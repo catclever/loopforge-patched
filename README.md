@@ -1,6 +1,6 @@
 # loopforge-patched
 
-Private build repository for compiling patched **official release** images of [`Tencent/LoopForge`](https://github.com/Tencent/LoopForge) without tracking unreleased `main` commits.
+Build repository for compiling patched **official release** images of [`Tencent/LoopForge`](https://github.com/Tencent/LoopForge) without tracking unreleased `main` commits.
 
 ## Included Upstream PRs
 
@@ -34,22 +34,18 @@ docker info --format '{{.Architecture}}'
 
 ## 3. Deploy on Your LoopForge Server
 
-Because `catclever/loopforge-patched` is a **private** repository, its GHCR package is private by default.
+Once the GHCR container package (`ghcr.io/catclever/loopforge-patched`) is set to **Public** in GitHub Packages settings, servers can pull it directly with **no `docker login` or PAT required**. (If you keep the package Private, run `echo "<PAT>" | docker login ghcr.io -u catclever --password-stdin` once on the server.)
 
-1. Log in to GHCR once on your server using a GitHub Personal Access Token (classic) with `read:packages` scope (or fine-grained PAT with Packages read access):
-
-   ```bash
-   echo "<YOUR_GITHUB_PAT>" | docker login ghcr.io -u catclever --password-stdin
-   ```
-
-2. In your LoopForge installation directory, set `LOOPFORGE_IMAGE` in `.env` (no changes to `compose.yaml` needed):
+1. In your LoopForge installation directory, set `LOOPFORGE_IMAGE` in `.env` (no changes to `compose.yaml` needed):
 
    ```env
    LOOPFORGE_IMAGE=ghcr.io/catclever/loopforge-patched:0.4.5-patched
    ```
 
-3. Pull and restart via LoopForge's upgrade script (`MIRROR=ghcr.io` avoids probing public Chinese mirrors for a private package):
+2. Pull and restart via LoopForge's upgrade script:
 
    ```bash
-   MIRROR=ghcr.io ./start.sh pull
+   ./start.sh pull
    ```
+
+   *(If the package is Private, use `MIRROR=ghcr.io ./start.sh pull` to skip public mirror probing.)*
