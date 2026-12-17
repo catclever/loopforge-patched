@@ -1,0 +1,381 @@
+diff --git a/internal/engine/borrowed_workspace_cache_test.go b/internal/engine/borrowed_workspace_cache_test.go
+new file mode 100644
+index 00000000..353763fa
+--- /dev/null
++++ b/internal/engine/borrowed_workspace_cache_test.go
+@@ -0,0 +1,174 @@
++package engine
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"testing"
++
++	"agentflow/internal/domain"
++	"agentflow/internal/gitwork"
++	"agentflow/internal/repo"
++	"agentflow/internal/runtime"
++)
++
++type borrowedCheckoutTestSandbox struct {
++	runtime.Sandbox
++	driver string
++	calls  [][]string
++}
++
++func (s *borrowedCheckoutTestSandbox) Driver() string { return s.driver }
++
++func (s *borrowedCheckoutTestSandbox) Exec(ctx context.Context, command runtime.CommandSpec, sink runtime.EventSink) (string, error) {
++	s.calls = append(s.calls, slices.Clone(command.Argv))
++	return s.Sandbox.Exec(ctx, command, sink)
++}
++
++func TestBorrowedWorkspaceColdCloneUsesRepositoryCacheAndRecordsProgress(t *testing.T) {
++	remote := newBranchRemote(t)
++	previousCacheRoot := runtime.RepositoryCacheRoot()
++	cacheDir := t.TempDir()
++	if err := runtime.SetRepositoryCacheRoot(cacheDir); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() {
++		_ = runtime.SetRepositoryCacheRoot(previousCacheRoot)
++	})
++	activeCacheRoot := runtime.RepositoryCacheRoot()
++
++	store, err := repo.OpenTest()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer store.Close()
++
++	mgr := runtime.NewManager(t.TempDir())
++	e := New(store, mgr)
++	runID := "run-borrowed-cold-cache"
++	if err := store.PutRun(domain.Run{
++		ID:         runID,
++		WorkflowID: "wf-borrowed-cache",
++		Status:     "running",
++		Nodes: map[string]*domain.NodeRun{
++			"impl": {NodeID: "impl", Status: "running"},
++		},
++	}); err != nil {
++		t.Fatal(err)
++	}
++
++	realSB, err := mgr.AcquireRun(
++		context.Background(),
++		runID,
++		domain.SandboxProfile{Driver: domain.SandboxDriverBwrap},
++		runtime.SandboxRequirements{},
++		runtime.RunCredentials{},
++		runtime.SandboxResources{},
++	)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer realSB.Close(context.Background())
++
++	rawSB := realSB.(interface{ Unwrap() runtime.Sandbox }).Unwrap()
++	sb := &borrowedCheckoutTestSandbox{Sandbox: rawSB, driver: domain.SandboxDriverBwrap}
++	workspace := sb.Workspace()
++
++	checkoutCtx := runtime.WithRepositoryCacheIn(context.Background(), sb)
++	checkoutCtx = runtime.WithSandboxGit(checkoutCtx, sb, runtime.RunCredentials{})
++	checkoutCtx = e.withNodePreparationProgress(checkoutCtx, runID, "impl")
++
++	if got := gitwork.RepositoryCacheFrom(checkoutCtx); got != activeCacheRoot {
++		t.Fatalf("RepositoryCacheFrom = %q, want %q", got, activeCacheRoot)
++	}
++	if !gitwork.HasWorkspaceExecutor(checkoutCtx) {
++		t.Fatal("expected sandbox git executor to be attached for borrowed checkout")
++	}
++
++	repoID := "repo-cold-cache"
++	coldRepo := domain.RepositoryContext{
++		RepositoryID:        repoID,
++		Name:                "cold-repo",
++		CloneURL:            remote,
++		BaseBranch:          "master",
++		DefaultBranch:       "master",
++		WorkBranch:          "feature/cold-borrowed",
++		CreateNewWorkBranch: true,
++		WorkspaceDir:        "cold-repo",
++	}
++
++	if err := prepareRepositories(checkoutCtx, workspace, []domain.RepositoryContext{coldRepo}, true); err != nil {
++		t.Fatalf("prepareRepositories cold borrowed checkout: %v", err)
++	}
++
++	if _, err := os.Stat(filepath.Join(activeCacheRoot, repoID+".git", "objects")); err != nil {
++		t.Fatalf("cold borrowed clone did not populate host repository cache: %v", err)
++	}
++	if len(sb.calls) != 0 {
++		t.Fatalf("cold clone should run on host cache without sandbox git exec, got calls: %+v", sb.calls)
++	}
++	repoDir := filepath.Join(workspace, "cold-repo")
++	if branch, err := gitC(context.Background(), repoDir, "branch", "--show-current"); err != nil || strings.TrimSpace(branch) != "feature/cold-borrowed" {
++		t.Fatalf("cold cloned branch = %q, err = %v", branch, err)
++	}
++
++	run, ok := store.Run(runID)
++	if !ok {
++		t.Fatal("run missing from store")
++	}
++	hasEvent := false
++	for _, ev := range run.Events {
++		if strings.HasPrefix(ev.Type, "workspace.clone.") {
++			hasEvent = true
++			break
++		}
++	}
++	if !hasEvent {
++		t.Fatalf("expected workspace.clone.* run event, got %+v", run.Events)
++	}
++	hasStartedTelemetry, hasCompletedTelemetry := false, false
++	for _, tel := range run.Telemetry {
++		if tel.NodeID != "impl" || tel.Category != "sandbox" {
++			continue
++		}
++		if tel.Name == "workspace.clone.started" && tel.Phase == "start" {
++			hasStartedTelemetry = true
++		}
++		if tel.Name == "workspace.clone.completed" && tel.Phase == "finish" {
++			hasCompletedTelemetry = true
++		}
++	}
++	if !hasStartedTelemetry || !hasCompletedTelemetry {
++		t.Fatalf("expected clone start/completed node telemetry, got %+v", run.Telemetry)
++	}
++	hasCloneLog := false
++	for _, entry := range run.Logs {
++		if entry.Context.NodeID == "impl" && entry.Stream == "platform" && entry.Body != "" {
++			hasCloneLog = true
++			break
++		}
++	}
++	if !hasCloneLog {
++		t.Fatalf("expected node platform log entries from clone progress, got %+v", run.Logs)
++	}
++
++	// Subsequent turn where checkout already exists must continue inside the sandbox.
++	warmRepo := coldRepo
++	warmRepo.WorkBranch = "feature/warm-borrowed"
++	if err := prepareRepositories(checkoutCtx, workspace, []domain.RepositoryContext{warmRepo}, true); err != nil {
++		t.Fatalf("prepareRepositories existing borrowed checkout: %v", err)
++	}
++	sawSandboxCheckout := false
++	for _, argv := range sb.calls {
++		joined := strings.Join(argv, " ")
++		if strings.Contains(joined, "checkout --quiet -b feature/warm-borrowed") {
++			sawSandboxCheckout = true
++			break
++		}
++	}
++	if !sawSandboxCheckout {
++		t.Fatalf("existing borrowed checkout did not use sandbox git executor, calls=%+v", sb.calls)
++	}
++}
+diff --git a/internal/engine/node_execute.go b/internal/engine/node_execute.go
+index 69729a2c..8c570ee7 100644
+--- a/internal/engine/node_execute.go
++++ b/internal/engine/node_execute.go
+@@ -761,8 +761,9 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
+ 	}
+ 	checkoutCtx := runtime.WithRepositoryCacheIn(ctx, sb.Unwrap())
+ 	if current.UsesConversationWorkspace() {
+-		checkoutCtx = runtime.WithSandboxGit(ctx, sb.Unwrap(), gitCredentials)
++		checkoutCtx = runtime.WithSandboxGit(checkoutCtx, sb.Unwrap(), gitCredentials)
+ 	}
++	checkoutCtx = e.withNodePreparationProgress(checkoutCtx, runID, node.ID)
+ 	repositoryFallback := ""
+ 	if err := sb.prepareRepositoriesOnce(func() error {
+ 		if !stagingCheckout {
+diff --git a/internal/engine/repository_workspace.go b/internal/engine/repository_workspace.go
+index ad712fc5..fd9b34b1 100644
+--- a/internal/engine/repository_workspace.go
++++ b/internal/engine/repository_workspace.go
+@@ -95,7 +95,10 @@ func prepareSharedRepository(ctx context.Context, dir string, repository domain.
+ 			return err
+ 		}
+ 	}
+-	if !existing || repository.RequireExistingWorkBranch {
++	if !existing {
++		return prepareRepository(gitwork.WithWorkspaceExecutor(ctx, nil), dir, repository)
++	}
++	if repository.RequireExistingWorkBranch {
+ 		return prepareRepository(ctx, dir, repository)
+ 	}
+ 	ctx = withRepositoryGit(ctx, repository)
+diff --git a/internal/engine/workspace_preparation.go b/internal/engine/workspace_preparation.go
+index 8396626c..00a5ac77 100644
+--- a/internal/engine/workspace_preparation.go
++++ b/internal/engine/workspace_preparation.go
+@@ -98,6 +98,33 @@ func (e *Engine) withPreparationProgress(ctx context.Context, runID string) cont
+ 	})
+ }
+ 
++// withNodePreparationProgress records repository checkout progress on both run
++// events and node telemetry/logs so long clones remain observable on SOP runs.
++func (e *Engine) withNodePreparationProgress(ctx context.Context, runID, nodeID string) context.Context {
++	return procwatch.WithObserver(ctx, func(event procwatch.Event) {
++		name := "workspace." + event.Stage + "." + string(event.Kind)
++		e.AppendRunEvent(runID, name, event.Message)
++		phase := "progress"
++		level := ""
++		switch event.Kind {
++		case procwatch.Started:
++			phase = "start"
++		case procwatch.Completed:
++			phase = "finish"
++		case procwatch.Failed:
++			phase = "finish"
++			level = "error"
++		}
++		e.observe(runID, nodeID, domain.TelemetryEvent{
++			Category: "sandbox",
++			Name:     name,
++			Phase:    phase,
++			Level:    level,
++			Message:  event.Message,
++		})
++	})
++}
++
+ func (e *Engine) prepareLocalEnvironment(ctx context.Context, run domain.Run, env *runEnvironment) (runtime.WorkspacePreparationStatus, error) {
+ 	// The first sandbox call below builds the Docker image when it is missing.
+ 	ctx = e.withPreparationProgress(ctx, run.ID)
+diff --git a/internal/runner/repository_checkout.go b/internal/runner/repository_checkout.go
+index 71e4e226..9954f66e 100644
+--- a/internal/runner/repository_checkout.go
++++ b/internal/runner/repository_checkout.go
+@@ -42,6 +42,9 @@ func checkoutRepositoryForPreparation(ctx context.Context, workspace string, rep
+ 			}
+ 			return gitwork.ContinueSOPCheckout(ctx, workspace, repository.WorkBranch)
+ 		}
++		if !existing {
++			ctx = gitwork.WithWorkspaceExecutor(ctx, nil)
++		}
+ 	}
+ 	info, err := os.Lstat(filepath.Join(workspace, ".git"))
+ 	if os.IsNotExist(err) {
+diff --git a/internal/runner/repository_checkout_borrowed_cache_test.go b/internal/runner/repository_checkout_borrowed_cache_test.go
+new file mode 100644
+index 00000000..9e5f3c9b
+--- /dev/null
++++ b/internal/runner/repository_checkout_borrowed_cache_test.go
+@@ -0,0 +1,92 @@
++package runner
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"testing"
++
++	"agentflow/internal/domain"
++	"agentflow/internal/gitwork"
++	"agentflow/internal/runtime"
++)
++
++func TestTaskRepositoryContextPreservesCacheForBorrowedCheckout(t *testing.T) {
++	previousCacheRoot := runtime.RepositoryCacheRoot()
++	if err := runtime.SetRepositoryCacheRoot(t.TempDir()); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() {
++		_ = runtime.SetRepositoryCacheRoot(previousCacheRoot)
++	})
++	wantRoot := runtime.RepositoryCacheRoot()
++
++	task := domain.RunnerTask{
++		ID: "task-borrowed",
++		Sandbox: &domain.RunnerSandboxSpec{
++			Profile: domain.SandboxProfile{Driver: domain.SandboxDriverDocker},
++		},
++	}
++	inv := &domain.RunnerInvocation{
++		Repositories: []domain.RunnerRepository{
++			{RepositoryID: "repo-1", PreserveCheckout: true},
++		},
++	}
++
++	ctx := taskRepositoryContext(context.Background(), task, nil, inv)
++	if !gitwork.HasWorkspaceExecutor(ctx) {
++		t.Fatal("expected sandbox workspace executor for borrowed checkout")
++	}
++	if got := gitwork.RepositoryCacheFrom(ctx); got != wantRoot {
++		t.Fatalf("RepositoryCacheFrom = %q, want %q", got, wantRoot)
++	}
++}
++
++func TestCheckoutRepositoryForPreparationBorrowedColdCloneUsesCacheAndExistingUsesSandbox(t *testing.T) {
++	remote := bareRemoteWithBaseline(t)
++	cacheRoot := t.TempDir()
++	workspace := t.TempDir()
++
++	var sandboxCalls [][]string
++	ctx := gitwork.WithRepositoryCache(context.Background(), cacheRoot)
++	ctx = gitwork.WithWorkspaceExecutor(ctx, func(callCtx context.Context, dir string, command gitwork.WorkspaceCommand) (string, error) {
++		sandboxCalls = append(sandboxCalls, slices.Clone(command.Args))
++		return gitwork.RunWorkspaceCommand(gitwork.WithWorkspaceExecutor(callCtx, nil), dir, command)
++	})
++
++	coldRepo := &domain.RunnerRepository{
++		RepositoryID:        "repo-runner-cold",
++		CloneURL:            remote,
++		Ref:                 "master",
++		WorkBranch:          "feature/cold",
++		CreateNewWorkBranch: true,
++		PreserveCheckout:    true,
++	}
++	if err := checkoutRepositoryForPreparation(ctx, workspace, coldRepo, false); err != nil {
++		t.Fatalf("checkoutRepositoryForPreparation cold borrowed clone: %v", err)
++	}
++	if _, err := os.Stat(filepath.Join(cacheRoot, "repo-runner-cold.git", "objects")); err != nil {
++		t.Fatalf("cold borrowed clone did not populate host repository cache: %v", err)
++	}
++	if len(sandboxCalls) != 0 {
++		t.Fatalf("cold borrowed clone should run on host cache without sandbox executor, got calls=%+v", sandboxCalls)
++	}
++
++	warmRepo := *coldRepo
++	warmRepo.WorkBranch = "feature/warm"
++	if err := checkoutRepositoryForPreparation(ctx, workspace, &warmRepo, false); err != nil {
++		t.Fatalf("checkoutRepositoryForPreparation existing borrowed checkout: %v", err)
++	}
++	sawSandboxCheckout := false
++	for _, args := range sandboxCalls {
++		if strings.Contains(strings.Join(args, " "), "checkout --quiet -b feature/warm") {
++			sawSandboxCheckout = true
++			break
++		}
++	}
++	if !sawSandboxCheckout {
++		t.Fatalf("existing borrowed checkout did not use sandbox executor, calls=%+v", sandboxCalls)
++	}
++}
+diff --git a/internal/runner/run_sandbox.go b/internal/runner/run_sandbox.go
+index 6beedc32..a0ef6678 100644
+--- a/internal/runner/run_sandbox.go
++++ b/internal/runner/run_sandbox.go
+@@ -49,12 +49,13 @@ func (d *Daemon) acquireExecutionTaskSandbox(ctx context.Context, task domain.Ru
+ }
+ 
+ func taskRepositoryContext(ctx context.Context, task domain.RunnerTask, sandbox runtime.Sandbox, inv *domain.RunnerInvocation) context.Context {
++	cacheCtx := runtime.WithRepositoryCacheFor(ctx, runnerTaskSandboxDriver(task))
+ 	if preparesBorrowedCheckout(inv) {
+ 		credentials := invocationGitCredentials(inv)
+ 		credentials.GitSSHKeys = inv.GitSSHKeys
+-		return runtime.WithSandboxGit(ctx, sandbox, credentials)
++		return runtime.WithSandboxGit(cacheCtx, sandbox, credentials)
+ 	}
+-	return runtime.WithRepositoryCacheFor(ctx, runnerTaskSandboxDriver(task))
++	return cacheCtx
+ }
+ 
+ // acquireTaskSandbox returns the sandbox a task executes in and the function

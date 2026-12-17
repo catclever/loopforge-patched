@@ -1,0 +1,166 @@
+name: Build patched LoopForge image
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream release tag (leave empty for latest Tencent/LoopForge release, e.g. v0.4.5)"
+        required: false
+        default: ""
+        type: string
+      platforms:
+        description: "Target image platform(s)"
+        required: true
+        default: "linux/amd64"
+        type: choice
+        options:
+          - linux/amd64
+          - linux/arm64
+          - linux/amd64,linux/arm64
+      prs:
+        description: "Space-separated upstream PR numbers to apply"
+        required: true
+        default: "2112 2163 2174"
+        type: string
+      push:
+        description: "Push built image to GHCR"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-${{ inputs.tag || 'latest' }}-${{ inputs.platforms }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: "Tencent/LoopForge"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout patch repository
+        uses: actions/checkout@v7.0.1
+        with:
+          path: ops
+
+      - name: Resolve target upstream release tag
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG}"
+          if [[ -z "${TAG}" ]]; then
+            TAG="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name)"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Target tag '${TAG}' is not a valid release tag (expected vMAJOR.MINOR.PATCH)"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "image=${IMAGE}"
+            echo "build_date=$(date -u +%F)"
+            echo "browser_image=ghcr.io/tencent/loopforge:browser-${VERSION}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${TAG} -> ${IMAGE}:${VERSION}-patched"
+
+      - name: Checkout upstream LoopForge at release tag
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ steps.meta.outputs.tag }}
+          path: src
+          fetch-depth: 0
+
+      - name: Apply upstream PR patches
+        id: patch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRS: ${{ inputs.prs }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        working-directory: src
+        run: |
+          set -euo pipefail
+          UPSTREAM_COMMIT="$(git rev-parse HEAD)"
+          echo "commit=${UPSTREAM_COMMIT}" >> "$GITHUB_OUTPUT"
+
+          for pr in ${PRS}; do
+            INFO="$(gh api "repos/${UPSTREAM_REPO}/pulls/${pr}")"
+            MERGED="$(echo "${INFO}" | jq -r .merged)"
+            STATE="$(echo "${INFO}" | jq -r .state)"
+
+            if [[ "${MERGED}" == "true" ]]; then
+              MERGE_SHA="$(echo "${INFO}" | jq -r .merge_commit_sha)"
+              if git cat-file -e "${MERGE_SHA}^{commit}" 2>/dev/null \
+                 && git merge-base --is-ancestor "${MERGE_SHA}" HEAD; then
+                echo "PR #${pr} is already included in ${TAG}, skipping."
+                continue
+              fi
+              echo "PR #${pr} is merged on upstream main but not in ${TAG} yet; still applying."
+            elif [[ "${STATE}" != "open" ]]; then
+              echo "::error::PR #${pr} was closed without merging!"
+              exit 1
+            fi
+
+            BACKPORT_PATCH="../ops/patches/${TAG}/${pr}.patch"
+            if [[ -f "${BACKPORT_PATCH}" ]]; then
+              echo "Applying pinned backport patch ${BACKPORT_PATCH} for PR #${pr}..."
+              git apply --check "${BACKPORT_PATCH}"
+              git apply "${BACKPORT_PATCH}"
+            else
+              echo "Fetching upstream diff for PR #${pr}..."
+              curl -fsSL "https://github.com/${UPSTREAM_REPO}/pull/${pr}.diff" -o "/tmp/pr-${pr}.diff"
+              git apply --check "/tmp/pr-${pr}.diff"
+              git apply "/tmp/pr-${pr}.diff"
+            fi
+          done
+
+          echo "Applied changes summary:"
+          git status -s
+
+      - name: Set up QEMU
+        if: contains(inputs.platforms, 'arm64')
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        if: inputs.push
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push patched LoopForge image
+        uses: docker/build-push-action@v7
+        with:
+          context: src
+          file: src/Dockerfile
+          platforms: ${{ inputs.platforms }}
+          push: ${{ inputs.push }}
+          build-args: |
+            LOOPFORGE_COMMIT=${{ steps.patch.outputs.commit }}
+            LOOPFORGE_RELEASE_VERSION=${{ steps.meta.outputs.tag }}-patched
+            LOOPFORGE_BUILD_DATE=${{ steps.meta.outputs.build_date }}
+            LOOPFORGE_BROWSER_RELEASE_IMAGE=${{ steps.meta.outputs.browser_image }}
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}-patched
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}
+            ${{ steps.meta.outputs.image }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
