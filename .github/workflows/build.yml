@@ -20,7 +20,7 @@ on:
       prs:
         description: "Space-separated upstream PR numbers to apply"
         required: true
-        default: "2112 2163 2174"
+        default: "2112 2163 2174 2198"
         type: string
       push:
         description: "Push built image to GHCR"
