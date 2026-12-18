@@ -8,6 +8,7 @@ Build repository for compiling patched **official release** images of [`Tencent/
 - `#2163` — `fix(engine,repo)`: 消除后台轮询与活跃运行检查中的 `runs` 全表扫描及 N+1 查询
 - `#2174` — `fix(engine,runner)`: use repository cache and observe progress for cold borrowed checkouts
 - `#2198` — `feat(runtime)`: exclude build/dist/target build output directories from workspace checkpoints (based on #2029)
+- `#2199` — `fix(compose)`: run platform under an init reaper to reap orphaned child processes
 
 `patches/v0.4.5/*.patch` holds the verified backport patches for `v0.4.5`. When upstream cuts a newer release (e.g. `v0.4.6`), the workflow automatically:
 1. Skips any PR whose merge commit is already an ancestor of that release tag.

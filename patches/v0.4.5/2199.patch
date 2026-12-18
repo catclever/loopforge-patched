@@ -1,0 +1,13 @@
+diff --git a/compose.yaml b/compose.yaml
+index 87c78849e4..e686cc6627 100644
+--- a/compose.yaml
++++ b/compose.yaml
+@@ -39,6 +39,8 @@ services:
+         condition: service_healthy
+   platform:
+     profiles: [platform]
++    # Let Docker's init process reap helpers orphaned inside the platform container.
++    init: true
+     # Workspace ownership includes the host name, even when the data volume survives a recreate.
+     hostname: ${LOOPFORGE_WORKSPACE_HOSTNAME:-loopforge-platform}
+     # Published release stack: never builds. Bump the pinned tag (here and in
