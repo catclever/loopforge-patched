@@ -8,8 +8,9 @@ Build repository for compiling patched **official release** images of [`Tencent/
 - `#2163` — `fix(engine,repo)`: 消除后台轮询与活跃运行检查中的 `runs` 全表扫描及 N+1 查询
 - `#2174` — `fix(engine,runner)`: use repository cache and observe progress for cold borrowed checkouts
 - `#2198` — `feat(runtime)`: exclude build/dist/target build output directories from workspace checkpoints (based on #2029)
+- `#2209` — `fix`: 完善工作区归属、失败快照名额释放与助手轮询诊断（包含 `#2200`）
 
-`patches/v0.4.5/*.patch` holds the verified backport patches for `v0.4.5`. When upstream cuts a newer release (e.g. `v0.4.6`), the workflow automatically:
+`patches/v0.4.5/*.patch` holds the verified backport patches for `v0.4.5`. For `v0.4.6` and newer releases, the workflow automatically:
 1. Skips any PR whose merge commit is already an ancestor of that release tag.
 2. Applies `patches/<tag>/<pr>.patch` if present, otherwise fetches `pull/<pr>.diff` directly from `Tencent/LoopForge` and verifies it cleanly with `git apply --check`.
 
@@ -29,7 +30,7 @@ docker info --format '{{.Architecture}}'
 ## 2. Trigger a Build
 
 1. Open **Actions → Build patched LoopForge image → Run workflow**.
-2. Leave `tag` empty (resolves latest official release, currently `v0.4.5`) or enter e.g. `v0.4.5`.
+2. Leave `tag` empty (resolves latest official release, currently `v0.4.6`) or enter e.g. `v0.4.6`.
 3. Select `platforms` matching your server (`linux/amd64` by default).
 4. Run the workflow and wait for it to push `ghcr.io/catclever/loopforge-patched:<version>-patched`.
 
@@ -40,7 +41,7 @@ Once the GHCR container package (`ghcr.io/catclever/loopforge-patched`) is set t
 1. In your LoopForge installation directory, set `LOOPFORGE_IMAGE` in `.env` (no changes to `compose.yaml` needed):
 
    ```env
-   LOOPFORGE_IMAGE=ghcr.io/catclever/loopforge-patched:0.4.5-patched
+   LOOPFORGE_IMAGE=ghcr.io/catclever/loopforge-patched:0.4.6-patched
    ```
 
 2. Pull and restart via LoopForge's upgrade script:

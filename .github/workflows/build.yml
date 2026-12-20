@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Upstream release tag (leave empty for latest Tencent/LoopForge release, e.g. v0.4.5)"
+        description: "Upstream release tag (leave empty for latest Tencent/LoopForge release, e.g. v0.4.6)"
         required: false
         default: ""
         type: string
@@ -20,7 +20,7 @@ on:
       prs:
         description: "Space-separated upstream PR numbers to apply"
         required: true
-        default: "2112 2163 2174 2198"
+        default: "2112 2163 2174 2198 2209"
         type: string
       push:
         description: "Push built image to GHCR"
