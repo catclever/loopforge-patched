@@ -1,0 +1,133 @@
+diff --git a/internal/repo/models.go b/internal/repo/models.go
+index 68a600e..e42febc 100644
+--- a/internal/repo/models.go
++++ b/internal/repo/models.go
+@@ -347,7 +347,7 @@ func (taskRow) TableName() string { return "tasks" }
+ 
+ type runRow struct {
+ 	Kind               string     `gorm:"column:kind;size:32"`
+-	ID                 string     `gorm:"column:id;primaryKey;size:64"`
++	ID                 string     `gorm:"column:id;primaryKey;size:64;index:idx_runs_created_id,priority:2"`
+ 	WorkflowID         string     `gorm:"column:workflow_id;index:idx_runs_workflow_updated;size:64"`
+ 	Status             string     `gorm:"column:status;index:idx_runs_status;index:idx_runs_status_cleaned,priority:1;index:idx_runs_quota_bucket,priority:2;size:32"`
+ 	QuotaBucket        *string    `gorm:"column:quota_bucket;size:128;index:idx_runs_quota_bucket,priority:1"`
+@@ -379,7 +379,7 @@ type runRow struct {
+ 	WorkspaceEditUntil *time.Time `gorm:"column:workspace_edit_until"`
+ 	WorkspaceCleaned   *time.Time `gorm:"column:workspace_cleaned_at;index:idx_runs_status_cleaned,priority:2"`
+ 	CleanupNotBefore   *time.Time `gorm:"column:workspace_cleanup_not_before"`
+-	Created            *time.Time `gorm:"column:created_at"`
++	Created            *time.Time `gorm:"column:created_at;index:idx_runs_created_id,priority:1"`
+ 	Updated            *time.Time `gorm:"column:updated_at"`
+ }
+ 
+diff --git a/internal/repo/mysql_live_test.go b/internal/repo/mysql_live_test.go
+index d6677be..f92cce6 100644
+--- a/internal/repo/mysql_live_test.go
++++ b/internal/repo/mysql_live_test.go
+@@ -12,6 +12,57 @@ import (
+ 	"agentflow/internal/domain"
+ )
+ 
++func TestMySQLRunSummariesWithLargeWorkflowSnapshot(t *testing.T) {
++	dsn := os.Getenv("AGENTFLOW_TEST_MYSQL_DSN")
++	if dsn == "" {
++		t.Skip("AGENTFLOW_TEST_MYSQL_DSN is not set")
++	}
++	s, err := Open(dsn)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer s.Close()
++	suffix := time.Now().UTC().UnixNano()
++	ids := []string{fmt.Sprintf("large-snapshot-a-%d", suffix), fmt.Sprintf("large-snapshot-b-%d", suffix)}
++	defer func() {
++		for _, id := range ids {
++			_ = s.DB.Exec("DELETE FROM runs WHERE id=?", id)
++		}
++	}()
++	base := time.Now().UTC().Add(-time.Minute)
++	for i, id := range ids {
++		run := domain.Run{ID: id, WorkflowID: id, Status: "succeeded", CreatedAt: base.Add(time.Duration(i) * time.Second),
++			WorkflowSnapshot: domain.WorkflowDefinition{ID: id, Name: "large snapshot", Description: strings.Repeat("x", 400*1024)}}
++		if err := s.PutRun(run); err != nil {
++			t.Fatal(err)
++		}
++	}
++	got, err := s.RunSummariesFor(domain.AnalyticsFilter{WorkflowID: ids[0]}, "")
++	if err != nil {
++		t.Fatal(err)
++	}
++	// Query each workflow independently above would only return one row; use the
++	// unfiltered call to verify both rows and their tie-break ordering.
++	got, err = s.RunSummariesFor(domain.AnalyticsFilter{}, "")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var found []domain.Run
++	for _, run := range got {
++		if run.ID == ids[0] || run.ID == ids[1] {
++			found = append(found, run)
++		}
++	}
++	if len(found) != 2 || found[0].ID != ids[1] || found[1].ID != ids[0] {
++		t.Fatalf("large snapshot ordering: got=%v", found)
++	}
++	for _, run := range found {
++		if run.WorkflowSnapshot.Description != "" {
++			t.Fatalf("snapshot description was not omitted for %s", run.ID)
++		}
++	}
++}
++
+ func TestMySQLReadsObserveExternalChangesWithoutReload(t *testing.T) {
+ 	dsn := os.Getenv("AGENTFLOW_TEST_MYSQL_DSN")
+ 	if dsn == "" {
+diff --git a/internal/repo/runs.go b/internal/repo/runs.go
+index 3ec83ba..ec30ce7 100644
+--- a/internal/repo/runs.go
++++ b/internal/repo/runs.go
+@@ -262,13 +262,40 @@ func (r *RunsRepo) runSummariesFor(filter domain.AnalyticsFilter, issueID string
+ 			'collaborationMode', JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.collaborationMode')), 'status', JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.status')),
+ 			'version', JSON_EXTRACT(snapshot, '$.version'), 'publishedRevision', JSON_EXTRACT(snapshot, '$.publishedRevision')) AS snapshot`
+ 	}
+-	if err := q.Select("id", "kind", "workflow_id", "status", "admission_state", "queue_entered_at", "quota_exempt", "cancel_requested", "pause_requested", "human_context", "revision", "SUBSTR(input, 1, 500) AS input", "repository", "repositories", snapshotExpr, "execution_context", "usage_json", "tool_calls", "telemetry_sequence", "log_sequence", "owner_instance_id", "lease_until", "execution_generation", "workspace_host", "workspace_root", "workspace_cleaned_at", "created_at", "updated_at").
+-		Order("created_at DESC, id DESC").
+-		Find(&rows).Error; err != nil {
++	// Sort only the narrow id/timestamp projection. Fetching JSON/TEXT columns
++	// in the sorted query makes MySQL filesort materialize wide rows.
++	var ordered []struct {
++		ID      string     `gorm:"column:id"`
++		Created *time.Time `gorm:"column:created_at"`
++	}
++	if err := q.Select("id", "created_at").Order("created_at DESC, id DESC").Find(&ordered).Error; err != nil {
+ 		return nil, nil, err
+ 	}
+-	candidates := make([]domain.Run, 0, len(rows))
++	orderedIDs := make([]string, 0, len(ordered))
++	for _, item := range ordered {
++		orderedIDs = append(orderedIDs, item.ID)
++	}
++	for start := 0; start < len(orderedIDs); start += 500 {
++		end := start + 500
++		if end > len(orderedIDs) {
++			end = len(orderedIDs)
++		}
++		var batch []runRow
++		if err := r.DB.Where("id IN ?", orderedIDs[start:end]).Select("id", "kind", "workflow_id", "status", "admission_state", "queue_entered_at", "quota_exempt", "cancel_requested", "pause_requested", "human_context", "revision", "SUBSTR(input, 1, 500) AS input", "repository", "repositories", snapshotExpr, "execution_context", "usage_json", "tool_calls", "telemetry_sequence", "log_sequence", "owner_instance_id", "lease_until", "execution_generation", "workspace_host", "workspace_root", "workspace_cleaned_at", "created_at", "updated_at").Find(&batch).Error; err != nil {
++			return nil, nil, err
++		}
++		rows = append(rows, batch...)
++	}
++	rowByID := make(map[string]runRow, len(rows))
+ 	for _, row := range rows {
++		rowByID[row.ID] = row
++	}
++	candidates := make([]domain.Run, 0, len(rows))
++	for _, id := range orderedIDs {
++		row, ok := rowByID[id]
++		if !ok {
++			continue
++		}
+ 		run := runFromRow(row)
+ 		if run.ExecutionContext.IsEvolutionReplay() && !filter.IncludeEvolutionReplays {
+ 			continue

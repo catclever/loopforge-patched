@@ -9,6 +9,7 @@ Build repository for compiling patched **official release** images of [`Tencent/
 - `#2174` — `fix(engine,runner)`: use repository cache and observe progress for cold borrowed checkouts
 - `#2198` — `feat(runtime)`: exclude build/dist/target build output directories from workspace checkpoints (based on #2029)
 - `#2209` — `fix`: 完善工作区归属、失败快照名额释放与助手轮询诊断（包含 `#2200`）
+- `#2221` — `fix(repo)`: 避免 runs 汇总查询触发 MySQL 排序缓冲耗尽
 
 `patches/v0.4.5/*.patch` holds the verified backport patches for `v0.4.5`. For `v0.4.6` and newer releases, the workflow automatically:
 1. Skips any PR whose merge commit is already an ancestor of that release tag.
