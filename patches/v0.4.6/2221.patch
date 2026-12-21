@@ -83,7 +83,7 @@ index d6677be..f92cce6 100644
  	dsn := os.Getenv("AGENTFLOW_TEST_MYSQL_DSN")
  	if dsn == "" {
 diff --git a/internal/repo/runs.go b/internal/repo/runs.go
-index 3ec83ba..ec30ce7 100644
+index 3ec83ba..786604f 100644
 --- a/internal/repo/runs.go
 +++ b/internal/repo/runs.go
 @@ -262,13 +262,40 @@ func (r *RunsRepo) runSummariesFor(filter domain.AnalyticsFilter, issueID string
@@ -99,7 +99,7 @@ index 3ec83ba..ec30ce7 100644
 +		ID      string     `gorm:"column:id"`
 +		Created *time.Time `gorm:"column:created_at"`
 +	}
-+	if err := q.Select("id", "created_at").Order("created_at DESC, id DESC").Find(&ordered).Error; err != nil {
++	if err := q.Model(&runRow{}).Select("id", "created_at").Order("created_at DESC, id DESC").Find(&ordered).Error; err != nil {
  		return nil, nil, err
  	}
 -	candidates := make([]domain.Run, 0, len(rows))
