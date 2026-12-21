@@ -1,0 +1,1497 @@
+diff --git a/chatbot/src/useChat.js b/chatbot/src/useChat.js
+index b8e43859d4..573b3c7ec2 100644
+--- a/chatbot/src/useChat.js
++++ b/chatbot/src/useChat.js
+@@ -120,6 +120,10 @@ function withSessionTitle(session, source) {
+ }
+ 
+ export function useChat() {
++  const generationPollMissing = useRef(null);
++  const [generationPollEpoch, wakeGenerationPoll] = useState(0);
++  const pollingAuthBlocked = useRef(false);
++  const [pollingPaused, setPollingPaused] = useState(false);
+   const stopRequestRef = useRef(null);
+   const accountDefaultsRef = useRef(null);
+   const draftExecutorPicked = useRef(false);
+@@ -171,6 +175,11 @@ export function useChat() {
+     // A queued message sent with "send now": it interrupts the running reply
+     // and stays on screen until the server's follow-up turn has started.
+     [steering, setSteering] = useState(null);
++  const pausePollingForLogin = useCallback(() => {
++    pollingAuthBlocked.current = true;
++    setPollingPaused(true);
++    setError(uiText("登录已失效，请重新登录后刷新页面。", "Your session expired. Sign in again and reload this page."));
++  }, []);
+   // The users endpoint returns a complete snapshot. Credentials omitted
+   // after deletion must not survive in the authenticated user's profile.
+   const user = useMemo(() => identity && { ...identity, ...users.find(row => row.id === identity.id) }, [identity, users]);
+@@ -216,8 +225,10 @@ export function useChat() {
+     const titlesAtRequest = renamedTitles.current;
+     const mode = recent ? "recent" : view;
+     const path = sessionPath(id) + (mode ? `?view=${mode}` : "");
+-    return mergeRenamedTitle(await api(path), titlesAtRequest);
+-  }, [mergeRenamedTitle]);
++    if (pollingAuthBlocked.current) throw Object.assign(new Error("请重新登录"), { status: 401 });
++    try { return mergeRenamedTitle(await api(path), titlesAtRequest); }
++    catch (error) { if (error.status === 401) pausePollingForLogin(); throw error; }
++  }, [mergeRenamedTitle, pausePollingForLogin]);
+   const activityRequests = useRef(new Map());
+   const loadActivity = useCallback((id, index, ref, cursor = 0, dispatch = "") => {
+     const query = new URLSearchParams({ view: "activity", index, ref, cursor });
+@@ -232,8 +243,11 @@ export function useChat() {
+   }, []);
+   const refreshSessions = useCallback(async () => {
+     const titlesAtRequest = renamedTitles.current;
+-    const rows = (await api("/api/assistant/sessions") || [])
+-      .map((row) => mergeRenamedTitle(row, titlesAtRequest));
++    if (pollingAuthBlocked.current) return [];
++    let response;
++    try { response = await api("/api/assistant/sessions"); }
++    catch (error) { if (error.status === 401) pausePollingForLogin(); throw error; }
++    const rows = (response || []).map((row) => mergeRenamedTitle(row, titlesAtRequest));
+     setSessions(rows);
+     const row = rows.find((item) => item.id === currentId.current);
+     if (row?.title) {
+@@ -243,7 +257,8 @@ export function useChat() {
+           : prev,
+       );
+     }
+-  }, [mergeRenamedTitle]);
++    return rows;
++  }, [mergeRenamedTitle, pausePollingForLogin]);
+   const changeURL = useCallback((id) => {
+     const url = new URL(location.href);
+     url.searchParams.delete("issueId");
+@@ -465,16 +480,16 @@ export function useChat() {
+     };
+   }, [activeId, identityKnown, readSession, syncProject]);
+   useEffect(() => {
+-    if (!ready) return;
++    if (!ready || pollingPaused) return;
+     const timer = setInterval(
+       () => void refreshSessions().catch(() => {}),
+       10000,
+     );
+     return () => clearInterval(timer);
+-  }, [ready, refreshSessions]);
++  }, [ready, refreshSessions, pollingPaused]);
+   const titlePrompt = (session?.messages || []).find((message) => message.role === "user")?.content || "";
+   useEffect(() => {
+-    if (!ready || !session?.id || session.titleEdited || session.titleGenerated) return;
++    if (!ready || pollingPaused || !session?.id || session.titleEdited || session.titleGenerated) return;
+     if (!titlePrompt.trim()) return;
+     let cancelled = false;
+     const timer = setInterval(async () => {
+@@ -504,22 +519,29 @@ export function useChat() {
+       clearInterval(timer);
+       clearTimeout(stop);
+     };
+-  }, [readSession, ready, session?.id, session?.title, session?.titleEdited, session?.titleGenerated, titlePrompt]);
++  }, [readSession, ready, session?.id, session?.title, session?.titleEdited, session?.titleGenerated, titlePrompt, pollingPaused]);
+   const openedId = session?.id;
+   useEffect(() => {
+-    if (!ready || !activeId || openedId !== activeId) return;
++    if (generation?.id && generationPollMissing.current === activeId) {
++      generationPollMissing.current = null;
++      wakeGenerationPoll((epoch) => epoch + 1);
++    }
++  }, [generation?.id, activeId]);
++  useEffect(() => {
++    if (!ready || pollingPaused || !activeId || openedId !== activeId) return;
+     let cancelled = false,
+       timer,
+       source,
+       cursor = 0,
+       genId = null,
+       loaded = null,
+-      connectionError = "";
++      connectionError = "",
++      missingGenerationDelay = 2000;
+     let accumulated = { answer: "", thinking: "", tools: [] };
+     const isCurrent = (revision) =>
+       !cancelled && currentId.current === activeId && generationRevision.current === revision;
+     const schedulePoll = (delay) => {
+-      if (cancelled || currentId.current !== activeId) return;
++      if (cancelled || pollingAuthBlocked.current || currentId.current !== activeId) return;
+       clearTimeout(timer);
+       timer = setTimeout(poll, delay);
+     };
+@@ -643,14 +665,37 @@ export function useChat() {
+         );
+         if (!isCurrent(revision)) return schedulePoll(200);
+         generationFound = true;
++        missingGenerationDelay = 2000;
+         await consume(g, revision);
+         if (!isCurrent(revision)) return schedulePoll(200);
+         if (g.status === "running" && connect(revision)) return;
+         schedulePoll(g.status === "running" ? 200 : 2000);
+       } catch (e) {
+         if (!isCurrent(revision)) return schedulePoll(200);
+-        // No reply was ever started here: nothing can be running.
+-        if (e.status === 404 && !generationFound) setGenerationKnown(activeId);
++        if (e.status === 401) {
++          source?.close();
++          pausePollingForLogin();
++          return;
++        }
++        if (e.status === 404 && !generationFound) {
++          generationPollMissing.current = activeId;
++          setGenerationKnown(activeId);
++          // An existing shared conversation may start a turn on another
++          // client. Back off while it exists, but stop stale tabs whose
++          // conversation disappeared. Neither case discards local drafts.
++          try {
++            const rows = await refreshSessions();
++            if (!rows.some((row) => row.id === activeId)) {
++              // Shared/read-only conversations need not appear in this user's
++              // list. Confirm disappearance using the session endpoint itself.
++              try { await readSession(activeId, { view: "title" }); }
++              catch (missing) { if (missing.status === 404 || missing.status === 401) return; }
++            }
++          } catch { /* authentication pauses all polling; network errors retry */ }
++          schedulePoll(missingGenerationDelay);
++          missingGenerationDelay = Math.min(missingGenerationDelay * 2, 60000);
++          return;
++        }
+         else {
+           connectionError = e.status ? e.message : "连接暂时中断，正在重连…";
+           setError(connectionError);
+@@ -664,7 +709,7 @@ export function useChat() {
+       clearTimeout(timer);
+       source?.close();
+     };
+-  }, [activeId, openedId, readSession, ready, refreshSessions, setGenerationKnown]);
++  }, [activeId, openedId, readSession, ready, refreshSessions, setGenerationKnown, generationPollEpoch, pausePollingForLogin, pollingPaused]);
+   const selectProject = useCallback(
+     async (id, { external = false } = {}) => {
+       const current = sessionRef.current;
+diff --git a/chatbot/tests/hooks.test.jsx b/chatbot/tests/hooks.test.jsx
+index 1f05210395..3dcfcfeb9f 100644
+--- a/chatbot/tests/hooks.test.jsx
++++ b/chatbot/tests/hooks.test.jsx
+@@ -2040,3 +2040,70 @@ describe("conversation hooks", () => {
+     }
+   });
+ });
++
++
++describe("conversation polling terminal failures", () => {
++  test.each(["sessions", "generation"])("pauses %s and other chat polling after HTTP 401", async (target) => {
++    history.replaceState({}, "", "/?session=s1");
++    const original = apiMock.getMockImplementation();
++    let unauthorized = false;
++    const calls = [];
++    apiMock.mockImplementation(async (path, options) => {
++      calls.push(path);
++      if (unauthorized && (target === "sessions" ? path === "/api/assistant/sessions" : path.includes("/generation")))
++        throw Object.assign(new Error("sign in"), { status: 401 });
++      if (path.includes("/generation")) return { id: "poll-generation", status: "completed", events: [] };
++      if (path.startsWith("/api/assistant/sessions/s1")) return { id: "s1", model: "m1", titleGenerated: true, messages: [{ role: "user", content: "draft retained" }] };
++      if (path === "/api/assistant/sessions") return [{ id: "s1", titleGenerated: true }];
++      return original(path, options);
++    });
++    const view = renderHook(useChat);
++    try {
++      await waitFor(() => expect(view.result.current.ready).toBe(true));
++      await waitFor(() => expect(view.result.current.session?.id).toBe("s1"));
++      await waitFor(() => expect(view.result.current.generation?.id).toBe("poll-generation"));
++      vi.useFakeTimers();
++      unauthorized = true;
++      if (target === "sessions") await act(async () => { await view.result.current.refreshSessions().catch(() => {}); });
++      else {
++        await act(async () => { view.result.current.open(null); });
++        await act(async () => { view.result.current.open("s1"); });
++      }
++      expect(view.result.current.error).toContain("重新登录");
++      const before = calls.length;
++      await act(async () => { await vi.advanceTimersByTimeAsync(60000); });
++      expect(calls.length).toBe(before);
++      expect(view.result.current.session?.id).toBe("s1");
++    } finally {
++      view.unmount(); vi.useRealTimers(); apiMock.mockImplementation(original);
++    }
++  });
++
++  test("refreshes conversations once and stops polling a nonexistent generation", async () => {
++    history.replaceState({}, "", "/?session=s1");
++    const original = apiMock.getMockImplementation();
++    let generationCalls = 0, lists = 0, sessionReads = 0;
++    apiMock.mockImplementation(async (path, options) => {
++      if (path.includes("/generation")) { generationCalls++; throw Object.assign(new Error("generation missing"), { status: 404 }); }
++      if (path === "/api/assistant/sessions") { lists++; return []; }
++      if (path.startsWith("/api/assistant/sessions/s1")) {
++        if (++sessionReads > 1) throw Object.assign(new Error("session missing"), { status: 404 });
++        return { id: "s1", titleGenerated: true, messages: [{ role: "user", content: "draft retained" }] };
++      }
++      return original(path, options);
++    });
++    const view = renderHook(useChat);
++    try {
++      await waitFor(() => expect(view.result.current.session?.id).toBe("s1"));
++      await waitFor(() => expect(generationCalls).toBe(1));
++      await waitFor(() => expect(lists).toBeGreaterThanOrEqual(2));
++      const transcript = structuredClone(view.result.current.session.messages);
++      vi.useFakeTimers();
++      await act(async () => { await vi.advanceTimersByTimeAsync(60000); });
++      expect(generationCalls).toBe(1);
++      expect(view.result.current.session.messages).toEqual(transcript);
++    } finally {
++      view.unmount(); vi.useRealTimers(); apiMock.mockImplementation(original);
++    }
++  });
++});
+diff --git a/cmd/agentflow/main.go b/cmd/agentflow/main.go
+index 354bcf08e1..72fede789f 100644
+--- a/cmd/agentflow/main.go
++++ b/cmd/agentflow/main.go
+@@ -194,7 +194,7 @@ func main() {
+ 			executeRuns = parsed
+ 		}
+ 	}
+-	e.ConfigureExecution(instanceID, host, leaseTTL, executeRuns)
++	e.ConfigureExecution(instanceID, config.WorkspaceHost(host), leaseTTL, executeRuns)
+ 	e.ConfigureCloudRunnerPool(engine.CloudRunnerPool{
+ 		Label:    os.Getenv("AGENTFLOW_CLOUD_RUNNER_LABEL"),
+ 		Projects: engine.ParseCloudRunnerProjects(os.Getenv("AGENTFLOW_CLOUD_RUNNER_PROJECTS")),
+@@ -242,7 +242,10 @@ func main() {
+ 		endpoints = endpoints.WithPrivateAgentToolGateway("http://" + agentToolLn.Addr().String())
+ 		config.SetCurrent(endpoints)
+ 		log.Printf("agent tool gateway=%s", endpoints.AgentToolGateway)
+-		e.ConfigureControl(engine.ControlConfig{Token: endpoints.ControlToken, FallbackURL: endpoints.WorkerFallbackURL, APIURL: endpoints.APIBase})
++		e.ConfigureControl(engine.ControlConfig{Role: role, URL: endpoints.ControlURL, Token: endpoints.ControlToken, FallbackURL: endpoints.WorkerFallbackURL, APIURL: endpoints.APIBase})
++		if role == "all" && executeRuns {
++			e.StartInstanceHeartbeat(claimCtx)
++		}
+ 		listenAddr := endpoints.ListenAddr
+ 		syncSvc = tracker.NewService()
+ 		token := *mcpToken
+diff --git a/compose.yaml b/compose.yaml
+index 87c78849e4..db2f9e7c9f 100644
+--- a/compose.yaml
++++ b/compose.yaml
+@@ -50,6 +50,10 @@ services:
+       - "host.docker.internal:host-gateway"
+     environment:
+       AGENTFLOW_HTTP_PORT: 8080
++      # Stable identity for this persistent workspace volume; keep it unique.
++      AGENTFLOW_WORKSPACE_HOST: ${AGENTFLOW_WORKSPACE_HOST:-}
++      AGENTFLOW_CONTROL_URL: ${AGENTFLOW_CONTROL_URL:-}
++      AGENTFLOW_CONTROL_TOKEN: ${AGENTFLOW_CONTROL_TOKEN:-}
+       AGENTFLOW_MYSQL_DSN: loopforge:${LOOPFORGE_DB_PASSWORD}@tcp(mysql:3306)/loopforge
+       AGENTFLOW_SESSION_SECRET: ${AGENTFLOW_SESSION_SECRET:?Run scripts/configure.sh first}
+       AGENTFLOW_PROJECT_CREDENTIAL_KEY: ${AGENTFLOW_PROJECT_CREDENTIAL_KEY:-}
+diff --git a/docs/deployment.md b/docs/deployment.md
+index 0fcd846e7d..654cc812d0 100644
+--- a/docs/deployment.md
++++ b/docs/deployment.md
+@@ -458,3 +458,41 @@ Asset evolution adds optional manual DDL and a separately applied product-templa
+ Run `python3 scripts/test-install.py -v` for installer regression tests covering sudo selection, direct Docker access, unattended permission failures, repeated installation, image mode and access URLs. With a locally built platform image, `LOOPFORGE_INSTALL_TEST_IMAGE=your-image bash scripts/test-install-live.sh` verifies real root and UID 65534 installations, non-loopback HTTP access, first-account creation and repeated installation in isolated Compose projects on random ports. This live test requires a Linux root test runner to drop privileges; it removes its own containers and volumes afterwards. To also exercise real sudo inside a disposable UID 1000 installer container, build `scripts/testdata/install-sudo.Dockerfile` with `--build-arg LOOPFORGE_TEST_BASE=your-image`, then pass that test image as `LOOPFORGE_INSTALL_SUDO_TEST_IMAGE`. The production installer itself does not require root.
+ 
+ From the repository root, run `bash scripts/test-container.sh` after installing `e2e/` dependencies and Chromium. It builds the production image, creates an isolated Compose project and database on ports 8093/33317, provisions test accounts, explicitly applies the observability baseline and public catalog, checks bundled CLIs and cross-platform runner/gate binaries, and runs the public browser suite. Its containers and volumes are removed afterwards. Override `LOOPFORGE_CONTAINER_TEST_PORT` and `LOOPFORGE_CONTAINER_MYSQL_PORT` when those ports are in use. Model calls are disabled for this clean-install check.
++
++### Persistent workspace ownership
++
++Combined (`all`) processes advertise their control endpoint just like Workers.
++Set `AGENTFLOW_CONTROL_URL` to a private address reachable by the other platform
++processes and use the same `AGENTFLOW_CONTROL_TOKEN`. The loopback default is
++only suitable for callers on the same network namespace.
++
++Set `AGENTFLOW_WORKSPACE_HOST` to a stable, unique identity for the owner of a
++persistent workspace volume. Keep that identity and the workspace root across
++container replacements; never share it between machines with different storage.
++Existing run bindings are not rewritten automatically. Before recovering an old
++binding, verify that its original owner is stopped, its run and workspace leases
++are inactive, the expected directory is on the mounted volume, and uncommitted
++files have been backed up. Use a reviewed maintenance procedure to reconcile the
++binding; do not assign an old hostname to unrelated storage or mark an unsaved
++workspace as cleaned merely to stop retries.
++
++### Checkpoint limits and recoverable caches
++
++Capture errors identify the inline RPC (12 MiB), compressed archive (512 MiB),
++expanded tar stream (2 GiB), transfer chunk (4 MiB), or entry-count (100,000)
++budget. Capture diagnostics show at most five largest regular files observed
++before the failure, using relative quoted paths; they are not a complete disk
++usage report. Existing inline snapshots and chunked transfers keep their formats.
++
++A stopped run whose checkpoint cannot be saved can release its admission slot
++without setting `workspace_cleaned_at`: the files and checkpoint retry state must
++remain available. This is not permission to delete the checkout.
++
++Do not automatically remove `.git` or exclude Maven's `.m2`: a checkout may depend
++on Git objects for recovery or on locally installed, unavailable artifacts.
++Before pruning a reproducible cache, inventory its size, check whether any files
++are tracked or locally authored, verify that its dependencies can be downloaded
++again, and back up uncommitted source and irreplaceable artifacts. Prefer placing
++future dependency caches outside the checkpoint root. If project-specific capture
++exclusions are added later, they must preserve tracked files and pass an offline
++restore/rebuild test; directory names alone do not prove reproducibility.
+diff --git a/internal/config/endpoints.go b/internal/config/endpoints.go
+index 106cb3277e..1b8c50fb4f 100644
+--- a/internal/config/endpoints.go
++++ b/internal/config/endpoints.go
+@@ -62,6 +62,9 @@ func LoadEndpoints(role, addrFlag string) (Endpoints, error) {
+ 	} else {
+ 		ep.ListenAddr = firstNonEmpty(addrFlag, ":"+httpPort)
+ 		ep.APIBase = firstNonEmpty(configuredAPI, LoopbackURL(ep.ListenAddr))
++		if role == "all" {
++			ep.ControlURL = firstNonEmpty(envURL("AGENTFLOW_CONTROL_URL"), LoopbackURL(ep.ListenAddr))
++		}
+ 		ep.PlatformBase = firstNonEmpty(envURL("AGENTFLOW_PLATFORM_MCP_URL"), ep.APIBase)
+ 	}
+ 	ep.AgentToolGateway = firstNonEmpty(envURL("AGENTFLOW_AGENT_TOOL_GATEWAY_URL"), ep.APIBase)
+@@ -155,3 +158,10 @@ func firstNonEmpty(values ...string) string {
+ 	}
+ 	return ""
+ }
++
++// WorkspaceHost identifies the persistent workspace owner, independently of a
++// container's ephemeral hostname. Operators must not share it across owners
++// with different storage. Existing bindings are never rewritten here.
++func WorkspaceHost(hostname string) string {
++	return firstNonEmpty(env("AGENTFLOW_WORKSPACE_HOST"), strings.TrimSpace(hostname))
++}
+diff --git a/internal/config/endpoints_test.go b/internal/config/endpoints_test.go
+index 358918e508..880a48815d 100644
+--- a/internal/config/endpoints_test.go
++++ b/internal/config/endpoints_test.go
+@@ -99,3 +99,28 @@ func TestPrivateAgentToolGatewayUnlessOverridden(t *testing.T) {
+ 		t.Fatalf("explicit override lost: %s", got)
+ 	}
+ }
++
++func TestCombinedOwnerEndpointsAndStableIdentity(t *testing.T) {
++	clearEndpointEnv(t)
++	t.Setenv("AGENTFLOW_WORKSPACE_HOST", "")
++	ep, err := LoadEndpoints("all", ":18080")
++	if err != nil || ep.ControlURL != "http://127.0.0.1:18080" {
++		t.Fatalf("all endpoints: %#v, %v", ep, err)
++	}
++	t.Setenv("AGENTFLOW_CONTROL_URL", "http://owner.internal:18080/")
++	ep, _ = LoadEndpoints("all", ":18080")
++	if ep.ControlURL != "http://owner.internal:18080" {
++		t.Fatalf("advertised URL: %q", ep.ControlURL)
++	}
++	api, _ := LoadEndpoints("api", ":18080")
++	if api.ControlURL != "" {
++		t.Fatal("API-only process advertised workspace ownership")
++	}
++	if WorkspaceHost("old-container") != "old-container" {
++		t.Fatal("hostname fallback lost")
++	}
++	t.Setenv("AGENTFLOW_WORKSPACE_HOST", " stable-storage-owner ")
++	if WorkspaceHost("old-container") != "stable-storage-owner" || WorkspaceHost("new-container") != "stable-storage-owner" {
++		t.Fatal("container restart changed stable workspace identity")
++	}
++}
+diff --git a/internal/engine/sop_idle_reclaim_test.go b/internal/engine/sop_idle_reclaim_test.go
+index 59065c36ee..e4f1be9025 100644
+--- a/internal/engine/sop_idle_reclaim_test.go
++++ b/internal/engine/sop_idle_reclaim_test.go
+@@ -717,3 +717,243 @@ func TestResumePausedChildActivityAcceptsLegacyMarker(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestSOPFailedCheckpointReleasesAdmissionWhilePreservingFiles(t *testing.T) {
++	t.Parallel()
++	t.Run("cancelled local run with permanent worktree error releases slot, promotes queue, and later reclaims", func(t *testing.T) {
++		e, s := newRecoveryEngine(t)
++		ec := domain.TelemetryContext{ProjectID: "cancel-perm", ExecutionMode: domain.ExecutionModeCloud}
++		run := stoppedSOPForReclaim(t, s, ec, "cancelled", false)
++		freeOthers := putSOPSlotHolders(t, s, ec, repo.ProjectRunLimit-1)
++		defer freeOthers()
++		queued := domain.Run{ID: "queued-behind-cancelled", Status: "running", WorkflowID: run.WorkflowID, WorkflowSnapshot: run.WorkflowSnapshot, ExecutionContext: ec, Nodes: map[string]*domain.NodeRun{}}
++		if err := s.PutRun(queued); err != nil {
++			t.Fatal(err)
++		}
++		if got, _ := s.RunState(queued.ID); got.Status != "queued" {
++			t.Fatalf("expected second run to queue behind cancelled run, got %q", got.Status)
++		}
++
++		root := e.RunWorkspace(run.ID)
++		writeSOPIdleFile(t, root)
++		gitfile := filepath.Join(root, ".git")
++		if err := os.WriteFile(gitfile, []byte("gitdir: /outside\n"), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		now := time.Now().UTC()
++		e.cleanupWorkspace(run, now)
++
++		got, _ := s.RunState(run.ID)
++		meta, ok := s.WorkspaceCheckpoint(run.ID)
++		if !ok || got.AdmissionState != "released" || !got.WorkspaceCleanedAt.IsZero() || meta.Error == "" || meta.SaveRetryAt == nil {
++			t.Fatalf("expected slot released with preserved files: admission=%q, cleaned=%v, meta=%+v", got.AdmissionState, got.WorkspaceCleanedAt, meta)
++		}
++		if !slices.ContainsFunc(got.Events, func(ev domain.RunEvent) bool { return ev.Type == "admission.released" }) {
++			t.Fatalf("missing admission.released event: %+v", got.Events)
++		}
++		promoted, err := s.PromoteQueuedRuns()
++		if err != nil || !slices.Contains(promoted, queued.ID) {
++			t.Fatalf("queued run did not promote after slot release: promoted=%v, err=%v", promoted, err)
++		}
++		if body, err := os.ReadFile(filepath.Join(root, "kept.txt")); err != nil || string(body) != sopIdleFile {
++			t.Fatalf("unsaved files lost: %q, %v", body, err)
++		}
++		if !slices.Contains(e.liveSandboxRunIDs(), run.ID) {
++			t.Fatal("unsaved workspace dropped from liveSandboxRunIDs")
++		}
++		// Removing the blocker still lets the next retry archive and reclaim files cleanly.
++		if err := os.Remove(gitfile); err != nil {
++			t.Fatal(err)
++		}
++		e.cleanupWorkspace(got, *meta.SaveRetryAt)
++		cleaned, _ := s.RunState(run.ID)
++		after, _ := s.WorkspaceCheckpoint(run.ID)
++		if cleaned.WorkspaceCleanedAt.IsZero() || cleaned.AdmissionState != "released" || after.SavedAt == nil || after.Error != "" {
++			t.Fatalf("retry did not reclaim files cleanly: cleaned=%v, admission=%q, meta=%+v", cleaned.WorkspaceCleanedAt, cleaned.AdmissionState, after)
++		}
++	})
++
++	for _, status := range []string{"failed", "waiting"} {
++		t.Run("idle "+status+" run with permanent 409 error releases slot and re-enters admission", func(t *testing.T) {
++			e, s := newRecoveryEngine(t)
++			runner := domain.Runner{
++				ID: "runner-" + status, Status: domain.RunnerStatusOnline,
++				Runtimes: []domain.RunnerRuntime{{Provider: "terminal", Status: domain.RuntimeStatusOnline}},
++			}
++			if err := s.PutRunner(runner); err != nil {
++				t.Fatal(err)
++			}
++			ec := domain.TelemetryContext{ProjectID: "p-" + status, ExecutionMode: domain.ExecutionModeRunner, ExecutionRunnerID: runner.ID}
++			run := stoppedSOPForReclaim(t, s, ec, status, false)
++			now := time.Now().UTC()
++			e.WorkspaceCheckpointTransport = func(context.Context, domain.Run, domain.RunnerWorkspaceRequest) (domain.RunnerWorkspaceResponse, error) {
++				return domain.RunnerWorkspaceResponse{Status: 409, Error: "workspace checkpoint exceeds size limit; keep original workspace"}, nil
++			}
++			// Before the 1-hour idle timeout, neither checkpoint nor slot release runs.
++			e.cleanupWorkspace(run, now)
++			if fresh, _ := s.RunState(run.ID); fresh.AdmissionState != "held" {
++				t.Fatalf("fresh %s run lost its slot: %q", status, fresh.AdmissionState)
++			}
++
++			run = setSOPIdleTime(t, s, run, now.Add(-2*time.Hour))
++			e.cleanupWorkspace(run, now)
++			got, _ := s.RunState(run.ID)
++			meta, _ := s.WorkspaceCheckpoint(run.ID)
++			if got.AdmissionState != "released" || !got.WorkspaceCleanedAt.IsZero() || meta.Error == "" || meta.SaveRetryAt == nil {
++				t.Fatalf("idle %s run did not release slot on permanent 409: admission=%q, cleaned=%v, meta=%+v", status, got.AdmissionState, got.WorkspaceCleanedAt, meta)
++			}
++
++			// Re-activating when slots are full queues without losing preserved files.
++			freeSlot := putSOPSlotHolders(t, s, ec, repo.ProjectRunLimit)
++			defer freeSlot()
++			var err error
++			if status == "failed" {
++				err = e.Retry(run.ID, "", "", "")
++			} else {
++				err = e.Approve(run.ID, "work", "")
++			}
++			if err != nil {
++				t.Fatalf("reactivate %s run: %v", status, err)
++			}
++			queued, _ := s.RunState(run.ID)
++			if queued.Status != "queued" || queued.AdmissionState != "queued" || !queued.WorkspaceCleanedAt.IsZero() {
++				t.Fatalf("reactivated run did not re-enter admission: status=%q, admission=%q, cleaned=%v", queued.Status, queued.AdmissionState, queued.WorkspaceCleanedAt)
++			}
++		})
++	}
++
++	t.Run("persistent offline runner releases slot after bounded retries while active terminal keeps slot", func(t *testing.T) {
++		for _, tc := range []struct {
++			name        string
++			resp        domain.RunnerWorkspaceResponse
++			transportEr error
++			wantRelease bool
++		}{
++			{
++				name:        "offline runner",
++				transportEr: errors.New("runner workspace unavailable"),
++				wantRelease: true,
++			},
++			{
++				name:        "active terminal",
++				resp:        domain.RunnerWorkspaceResponse{Status: 409, Code: domain.WorkspaceErrorTerminalActive, Error: "workspace terminal is still active"},
++				wantRelease: false,
++			},
++		} {
++			t.Run(tc.name, func(t *testing.T) {
++				e, s := newRecoveryEngine(t)
++				runner := domain.Runner{ID: "runner-" + safeRunnerPath(tc.name), Status: domain.RunnerStatusOffline}
++				if err := s.PutRunner(runner); err != nil {
++					t.Fatal(err)
++				}
++				ec := domain.TelemetryContext{ProjectID: "p-transient", ExecutionMode: domain.ExecutionModeRunner, ExecutionRunnerID: runner.ID}
++				run := stoppedSOPForReclaim(t, s, ec, "failed", false)
++				now := time.Now().UTC()
++				run = setSOPIdleTime(t, s, run, now.Add(-2*time.Hour))
++				e.WorkspaceCheckpointTransport = func(context.Context, domain.Run, domain.RunnerWorkspaceRequest) (domain.RunnerWorkspaceResponse, error) {
++					return tc.resp, tc.transportEr
++				}
++
++				for attempt := 1; attempt <= failedCheckpointAdmissionReleaseFailures; attempt++ {
++					run, _ = s.RunState(run.ID)
++					e.cleanupWorkspace(run, now)
++					got, _ := s.RunState(run.ID)
++					meta, _ := s.WorkspaceCheckpoint(run.ID)
++					if attempt < failedCheckpointAdmissionReleaseFailures {
++						if got.AdmissionState != "held" {
++							t.Fatalf("attempt %d prematurely released slot: %q", attempt, got.AdmissionState)
++						}
++					} else if tc.wantRelease {
++						if got.AdmissionState != "released" || !got.WorkspaceCleanedAt.IsZero() {
++							t.Fatalf("attempt %d did not release slot: admission=%q, cleaned=%v", attempt, got.AdmissionState, got.WorkspaceCleanedAt)
++						}
++					} else if got.AdmissionState != "held" {
++						t.Fatalf("active terminal error must never release slot: admission=%q", got.AdmissionState)
++					}
++					if meta.SaveRetryAt == nil {
++						t.Fatalf("attempt %d missing SaveRetryAt: %+v", attempt, meta)
++					}
++					now = meta.SaveRetryAt.Add(time.Second)
++				}
++			})
++		}
++	})
++
++	t.Run("already backed-off stuck run releases slot on first sweep", func(t *testing.T) {
++		e, s := newRecoveryEngine(t)
++		ec := domain.TelemetryContext{ProjectID: "backed-off", ExecutionMode: domain.ExecutionModeCloud}
++		run := stoppedSOPForReclaim(t, s, ec, "waiting", false)
++		now := time.Now().UTC()
++		run = setSOPIdleTime(t, s, run, now.Add(-24*time.Hour))
++		retryAt := now.Add(5 * time.Hour)
++		if err := s.DB.Create(&repo.WorkspaceCheckpoint{
++			RunID:        run.ID,
++			LastUsedAt:   now.Add(-24 * time.Hour),
++			Error:        "workspace checkpoint request failed (HTTP 409): workspace checkpoint exceeds file count limit",
++			SaveFailures: 12,
++			SaveRetryAt:  &retryAt,
++		}).Error; err != nil {
++			t.Fatal(err)
++		}
++		e.cleanupWorkspace(run, now)
++		got, _ := s.RunState(run.ID)
++		if got.AdmissionState != "released" || !got.WorkspaceCleanedAt.IsZero() {
++			t.Fatalf("already backed-off run kept its slot: admission=%q, cleaned=%v", got.AdmissionState, got.WorkspaceCleanedAt)
++		}
++	})
++}
++
++func TestCancelledRunnerRunWithoutWorkspaceCleansUpAndReleasesSlot(t *testing.T) {
++	t.Parallel()
++	for _, tc := range []struct {
++		name           string
++		status         string
++		materializeDir bool
++		wantCleaned    bool
++	}{
++		{"cancelled unmaterialized", "cancelled", false, true},
++		{"succeeded unmaterialized", "succeeded", false, true},
++		{"cancelled missing entry inside existing root", "cancelled", true, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			e, s := newRecoveryEngine(t)
++			runner := domain.Runner{ID: "runner-unmat", Status: domain.RunnerStatusOnline}
++			if err := s.PutRunner(runner); err != nil {
++				t.Fatal(err)
++			}
++			ec := domain.TelemetryContext{ProjectID: "unmat", ExecutionMode: domain.ExecutionModeRunner, ExecutionRunnerID: runner.ID}
++			run := stoppedSOPForReclaim(t, s, ec, tc.status, false)
++			root := filepath.Join(t.TempDir(), "runner-workspace")
++			if tc.materializeDir {
++				writeSOPIdleFile(t, root)
++			}
++			transfers := &runtime.CheckpointTransfers{}
++			t.Cleanup(transfers.Close)
++			e.WorkspaceCheckpointTransport = func(ctx context.Context, _ domain.Run, req domain.RunnerWorkspaceRequest) (domain.RunnerWorkspaceResponse, error) {
++				if req.Operation == domain.RunnerWorkspaceOperationCheckpointStatus {
++					return runtime.WorkspaceCheckpointStatus(root), nil
++				}
++				if tc.materializeDir && req.Operation == domain.RunnerWorkspaceOperationCheckpointExport {
++					return domain.RunnerWorkspaceResponse{Status: 404, Code: domain.WorkspaceErrorMissing, Error: "a file disappeared during export"}, nil
++				}
++				return transfers.Handle(ctx, root, req), nil
++			}
++			e.cleanupWorkspace(run, time.Now().UTC())
++			got, _ := s.RunState(run.ID)
++			task, exists := s.RunnerTask("rt-cleanup-" + run.ID)
++			if tc.wantCleaned {
++				if got.WorkspaceCleanedAt.IsZero() || got.AdmissionState != "released" || !exists || task.Action != domain.RunnerTaskActionCleanupRun {
++					t.Fatalf("expected unmaterialized %s run to clean up and release slot: cleaned=%v, admission=%q, task=%+v", tc.status, got.WorkspaceCleanedAt, got.AdmissionState, task)
++				}
++				meta, _ := s.WorkspaceCheckpoint(run.ID)
++				if meta.SavedAt == nil || meta.Error != "" {
++					t.Fatalf("expected empty checkpoint saved cleanly: %+v", meta)
++				}
++				return
++			}
++			if !got.WorkspaceCleanedAt.IsZero() || got.AdmissionState != "held" || exists {
++				t.Fatalf("missing entry inside existing checkout must back off without releasing: cleaned=%v, admission=%q, task=%+v", got.WorkspaceCleanedAt, got.AdmissionState, task)
++			}
++		})
++	}
++}
+diff --git a/internal/engine/sop_node.go b/internal/engine/sop_node.go
+index 34e0b87bbc..3479c4bad6 100644
+--- a/internal/engine/sop_node.go
++++ b/internal/engine/sop_node.go
+@@ -261,6 +261,7 @@ func (e *Engine) waitChildRun(ctx context.Context, parentID, childID string, lan
+ 	}
+ 	ticker := time.NewTicker(200 * time.Millisecond)
+ 	defer ticker.Stop()
++	lastApprovalWait := false
+ 	for {
+ 		select {
+ 		case <-ctx.Done():
+@@ -280,6 +281,22 @@ func (e *Engine) waitChildRun(ctx context.Context, parentID, childID string, lan
+ 			if !ok {
+ 				return domain.Run{}, errors.New(lang.Text("子 LOOP 运行消失", "Child LOOP run was not found."))
+ 			}
++			approvalWait := child.Status == "waiting" && childHasApprovalGate(child)
++			if approvalWait != lastApprovalWait {
++				e.updateRun(parentID, func(parent *domain.Run) {
++					for _, node := range parent.Nodes {
++						if node.Status != "running" || node.ChildRunID != childID {
++							continue
++						}
++						if approvalWait {
++							node.Activity = lang.Text("子 LOOP 等待人工审批：", "Child LOOP awaits human approval: ") + childID
++						} else {
++							node.Activity = lang.Text("正在执行子 LOOP ", "Running child LOOP ") + child.WorkflowID
++						}
++					}
++				})
++				lastApprovalWait = approvalWait
++			}
+ 			if domain.TerminalRunStatus(child.Status) {
+ 				if child, ok = e.repo.RunState(childID); !ok {
+ 					return domain.Run{}, fmt.Errorf(lang.Text("读取子 LOOP %s 的产物失败", "Could not read artifacts from child LOOP %s."), childID)
+@@ -346,3 +363,12 @@ func importChildArtifacts(parentID string, node domain.WorkflowNode, attempt int
+ 	}
+ 	return imported, nil
+ }
++
++func childHasApprovalGate(child domain.Run) bool {
++	for _, node := range child.Nodes {
++		if node.Status == "waiting_approval" {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/internal/engine/sop_node_test.go b/internal/engine/sop_node_test.go
+index 608caded77..5ed67e2d62 100644
+--- a/internal/engine/sop_node_test.go
++++ b/internal/engine/sop_node_test.go
+@@ -673,3 +673,44 @@ func TestImportChildArtifactsTakesNewestAttempt(t *testing.T) {
+ 		t.Fatalf("imported %+v, want only the newest plan", got)
+ 	}
+ }
++
++func TestSOPParentShowsApprovalWaitWithoutCompletingChild(t *testing.T) {
++	t.Parallel()
++	e, store := newRecoveryEngine(t)
++	parent := domain.Run{ID: "approval-parent", Status: "running", Nodes: map[string]*domain.NodeRun{"sub": {NodeID: "sub", Status: "running", ChildRunID: "approval-child"}}}
++	child := domain.Run{ID: "approval-child", WorkflowID: "child-workflow", Status: "waiting", Nodes: map[string]*domain.NodeRun{"gate": {NodeID: "gate", Status: "waiting_approval"}}}
++	for _, r := range []domain.Run{parent, child} {
++		if err := store.PutRun(r); err != nil {
++			t.Fatal(err)
++		}
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	done := make(chan error, 1)
++	go func() { _, err := e.waitChildRun(ctx, parent.ID, child.ID); done <- err }()
++	waitRun(t, store, parent.ID, 3*time.Second, func(r domain.Run) bool { return strings.Contains(r.Nodes["sub"].Activity, "等待人工审批") })
++	select {
++	case err := <-done:
++		t.Fatalf("approval was bypassed: %v", err)
++	default:
++	}
++	child.Status = "running"
++	child.Nodes["gate"].Status = "running"
++	if err := store.PutRun(child); err != nil {
++		t.Fatal(err)
++	}
++	waitRun(t, store, parent.ID, 3*time.Second, func(r domain.Run) bool { return strings.Contains(r.Nodes["sub"].Activity, "正在执行子 LOOP") })
++	child.Status = "succeeded"
++	child.Nodes["gate"].Status = "succeeded"
++	if err := store.PutRun(child); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatal(err)
++		}
++	case <-time.After(3 * time.Second):
++		t.Fatal("parent did not observe child completion")
++	}
++}
+diff --git a/internal/engine/workspace_checkpoint_stream.go b/internal/engine/workspace_checkpoint_stream.go
+index 799a967c63..abeeea10e0 100644
+--- a/internal/engine/workspace_checkpoint_stream.go
++++ b/internal/engine/workspace_checkpoint_stream.go
+@@ -176,7 +176,8 @@ func (e *Engine) downloadConversationCheckpoint(ctx context.Context, run domain.
+ 		return err
+ 	}
+ 	if err = workspaceCheckpointResponseError(response); err != nil {
+-		if errors.Is(err, os.ErrNotExist) && idleSOPStatus(run) && e.defaultExecutionRunner(run) != "" {
++		if errors.Is(err, os.ErrNotExist) && e.defaultExecutionRunner(run) != "" &&
++			(idleSOPStatus(run) || !run.IsWorkspace() && (run.Status == "cancelled" || run.Status == "succeeded")) {
+ 			// Export may also report a missing file inside the checkout. Only
+ 			// the Runner's direct probe can confirm that the root is absent.
+ 			meta, _ := e.repo.WorkspaceCheckpoint(run.ID)
+diff --git a/internal/engine/workspace_cleanup.go b/internal/engine/workspace_cleanup.go
+index 05d20f5d87..8a840b8ddc 100644
+--- a/internal/engine/workspace_cleanup.go
++++ b/internal/engine/workspace_cleanup.go
+@@ -4,6 +4,7 @@ import (
+ 	"agentflow/internal/domain"
+ 	"agentflow/internal/gitwork"
+ 	"agentflow/internal/repo"
++	"agentflow/internal/runtime"
+ 	"context"
+ 	"errors"
+ 	"fmt"
+@@ -232,9 +233,11 @@ func (e *Engine) cleanupWorkspace(run domain.Run, now time.Time) {
+ 	}
+ 	if checkpointErr != nil {
+ 		log.Printf("preserve workspace %s: %v", run.ID, checkpointErr)
++		e.releaseFailedCheckpointRunAdmission(run, now)
+ 		return
+ 	}
+ 	if managed && !checkpointClaimed {
++		e.releaseFailedCheckpointRunAdmission(run, now)
+ 		return
+ 	}
+ 	claimed, err := checkpointClaimed, error(nil)
+@@ -401,6 +404,72 @@ func (e *Engine) releaseCleanedRunAdmission(run domain.Run, message string) {
+ 	}
+ }
+ 
++// failedCheckpointAdmissionReleaseFailures bounds how many consecutive
++// transient checkpoint save failures a stopped top-level LOOP can hold its
++// concurrency slot across (5m + 10m backoff before the third failure).
++const failedCheckpointAdmissionReleaseFailures = 3
++
++func isActiveWorkspaceCheckpointError(message string) bool {
++	return strings.Contains(message, repo.ErrWorkspaceInUse.Error()) ||
++		strings.Contains(message, errWorkspaceTerminalActive.Error()) ||
++		strings.Contains(message, legacyCheckpointTerminalActive)
++}
++
++func shouldReleaseFailedCheckpointAdmission(meta repo.WorkspaceCheckpoint) bool {
++	if meta.Error == "" || isActiveWorkspaceCheckpointError(meta.Error) {
++		return false
++	}
++	return runtime.IsPermanentWorkspaceCheckpointError(meta.Error) ||
++		meta.SaveFailures >= failedCheckpointAdmissionReleaseFailures
++}
++
++// releaseFailedCheckpointRunAdmission decouples concurrency slot release from
++// uncheckpointable or persistently failing workspace saves. Unsaved files stay
++// protected on disk (workspace_cleaned_at remains zero) while queued runs can
++// proceed and a later retry still re-enters admission.
++func (e *Engine) releaseFailedCheckpointRunAdmission(run domain.Run, now time.Time) {
++	if sharesWorkspace(run) || run.IsWorkspace() || run.WorkflowID == domain.FreeCollaborationWorkflowID ||
++		run.ExecutionContext.ParentRunID != "" ||
++		(run.Status != "cancelled" && run.Status != "failed" && run.Status != "waiting") ||
++		run.AdmissionState == "released" || run.AdmissionState == "unstarted" ||
++		!run.WorkspaceCleanedAt.IsZero() || now.Before(run.WorkspaceCleanupNotBefore) {
++		return
++	}
++	meta, exists := e.repo.WorkspaceCheckpoint(run.ID)
++	if !exists || !shouldReleaseFailedCheckpointAdmission(meta) {
++		return
++	}
++	if meta.LeaseUntil != nil && meta.LeaseUntil.After(now) {
++		return
++	}
++	idleTimeout := ConversationWorkspaceIdleTimeout()
++	if idleSOPStatus(run) {
++		idleSince := run.UpdatedAt
++		if meta.LastUsedAt.After(idleSince) {
++			idleSince = meta.LastUsedAt
++		}
++		if idleSince.IsZero() || now.Before(idleSince.Add(idleTimeout)) {
++			return
++		}
++	}
++	if !e.conversationWorkspaceIdle(run) || e.conversationGenerationRunning(run) {
++		return
++	}
++	message := ""
++	if idleSOPStatus(run) {
++		message = "工作区已达到空闲时限但快照暂无法保存，已保留原工作区并释放运行名额"
++	} else if run.Status == "cancelled" {
++		message = "运行已取消，工作区快照暂无法保存，已保留原工作区并释放运行名额"
++	}
++	released, err := e.repo.ReleaseFailedCheckpointRunAdmission(run.ID, run.Revision, now, idleTimeout, message)
++	if err != nil {
++		log.Printf("release failed-checkpoint run admission %s: %v", run.ID, err)
++	} else if released {
++		e.publish(run.ID)
++		e.wakeRunClaimLoop()
++	}
++}
++
+ func (e *Engine) liveSandboxRunIDs() []string {
+ 	ids := e.repo.LiveSandboxRunIDs()
+ 	seen := map[string]bool{}
+diff --git a/internal/engine/workspace_control_test.go b/internal/engine/workspace_control_test.go
+index 8e19162986..ebbd895525 100644
+--- a/internal/engine/workspace_control_test.go
++++ b/internal/engine/workspace_control_test.go
+@@ -132,3 +132,30 @@ func TestWorkspaceControlFailureDoesNotRetryOrRejectUpstream(t *testing.T) {
+ 		t.Fatal("ordinary retry behavior changed")
+ 	}
+ }
++
++// Combined API/worker installations must advertise the owner of persisted
++// workspaces just like a dedicated Worker, without rewriting old run bindings.
++func TestCombinedWorkspaceOwnerSurvivesContainerIdentityChange(t *testing.T) {
++	t.Parallel()
++	first, store := newRecoveryEngine(t)
++	first.ConfigureExecution("container-a", "persistent-owner", time.Minute, true)
++	first.ConfigureControl(ControlConfig{Role: "all", URL: "http://owner.internal:8080", Token: "test-only"})
++	first.heartbeatInstance()
++	if got := store.WorkspaceHostControlURL("persistent-owner"); got != "http://owner.internal:8080" {
++		t.Fatalf("combined owner not discoverable: %q", got)
++	}
++	second := New(store, runtime.NewManager(t.TempDir()))
++	second.ConfigureExecution("container-b", "persistent-owner", time.Minute, true)
++	second.ConfigureControl(ControlConfig{Role: "all", URL: "http://replacement.internal:8080", Token: "test-only"})
++	// Expire the previous process instead of relying on sub-millisecond ordering.
++	if err := store.DB.Table("engine_instances").Where("instance_id = ?", "container-a").Update("lease_until", time.Now().Add(-time.Hour)).Error; err != nil {
++		t.Fatal(err)
++	}
++	second.heartbeatInstance()
++	if got := store.WorkspaceHostControlURL("persistent-owner"); got != "http://replacement.internal:8080" {
++		t.Fatalf("replacement owner not discoverable: %q", got)
++	}
++	if got := store.WorkspaceHostControlURL("old-unverified-host"); got != "" {
++		t.Fatalf("unverified historical host was adopted: %q", got)
++	}
++}
+diff --git a/internal/repo/run_admission.go b/internal/repo/run_admission.go
+index 3985cbf9d8..0828dc70ee 100644
+--- a/internal/repo/run_admission.go
++++ b/internal/repo/run_admission.go
+@@ -2,6 +2,7 @@ package repo
+ 
+ import (
+ 	"database/sql"
++	"errors"
+ 	"fmt"
+ 	"strings"
+ 	"time"
+@@ -492,14 +493,61 @@ func (r *RunsRepo) ReleaseIdleBorrowedSOPAdmission(runID string, revision int, n
+ 	return released && err == nil, err
+ }
+ 
++// ReleaseFailedCheckpointRunAdmission frees the concurrency slot of a stopped
++// top-level LOOP whose workspace checkpoint could not be saved, while keeping
++// workspace_cleaned_at NULL so unsaved files stay untouched on disk.
++func (r *RunsRepo) ReleaseFailedCheckpointRunAdmission(runID string, revision int, now time.Time, idleTimeout time.Duration, eventMessage string) (bool, error) {
++	released := false
++	err := r.DB.Transaction(func(tx *gorm.DB) error {
++		row, err := r.takeRunForUpdate(tx, runID)
++		if err != nil {
++			return err
++		}
++		run := runFromRow(row)
++		if row.Revision != revision || !isTopLevelSOP(run) || row.WorkspaceCleaned != nil ||
++			(row.Status != "cancelled" && row.Status != "failed" && row.Status != "waiting") ||
++			row.AdmissionState == "unstarted" || row.AdmissionState == "released" ||
++			row.CleanupNotBefore != nil && now.Before(*row.CleanupNotBefore) {
++			return nil
++		}
++		if run.ExecutionContext.WorkspaceRunID != "" && run.ExecutionContext.WorkspaceRunID != run.ID {
++			return nil
++		}
++		var checkpoint WorkspaceCheckpoint
++		if err := tx.Omit("archive").Where("run_id = ?", runID).Take(&checkpoint).Error; err != nil {
++			if errors.Is(err, gorm.ErrRecordNotFound) {
++				return nil
++			}
++			return err
++		}
++		if checkpoint.Error == "" || checkpoint.LeaseUntil != nil && checkpoint.LeaseUntil.After(now) {
++			return nil
++		}
++		if (row.Status == "failed" || row.Status == "waiting") && !sopWorkspaceIdleAfter(run, checkpoint, now, idleTimeout) {
++			return nil
++		}
++		active, err := r.hasActiveSOPTree(tx, run)
++		if err != nil || active {
++			return err
++		}
++		released = true
++		return releaseRunAdmissionEvent(tx, runID, "admission.released", eventMessage)
++	}, r.admissionTxOptions()...)
++	return released && err == nil, err
++}
++
+ func releaseRunAdmission(tx *gorm.DB, runID, eventMessage string) error {
++	return releaseRunAdmissionEvent(tx, runID, "workspace.reclaimed", eventMessage)
++}
++
++func releaseRunAdmissionEvent(tx *gorm.DB, runID, eventType, eventMessage string) error {
+ 	if err := tx.Model(&runRow{}).Where("id = ?", runID).Updates(map[string]any{
+ 		"admission_state": "released", "revision": gorm.Expr("revision + 1"),
+ 	}).Error; err != nil {
+ 		return err
+ 	}
+-	if eventMessage != "" {
+-		return appendAdmissionRunEvent(tx, runID, "workspace.reclaimed", eventMessage, time.Now().UTC())
++	if eventMessage != "" && eventType != "" {
++		return appendAdmissionRunEvent(tx, runID, eventType, eventMessage, time.Now().UTC())
+ 	}
+ 	return nil
+ }
+diff --git a/internal/repo/run_admission_test.go b/internal/repo/run_admission_test.go
+index fde7527a65..49eb544dfb 100644
+--- a/internal/repo/run_admission_test.go
++++ b/internal/repo/run_admission_test.go
+@@ -138,6 +138,100 @@ func TestReleaseCleanedRunAdmissionGuardsAndIdempotency(t *testing.T) {
+ 	}
+ }
+ 
++func TestReleaseFailedCheckpointRunAdmissionGuardsAndIdempotency(t *testing.T) {
++	s, err := OpenTest()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(s.Close)
++	now := time.Now().UTC().Truncate(time.Second)
++	old := now.Add(-2 * time.Hour)
++	future := now.Add(10 * time.Minute)
++	for _, tc := range []struct {
++		id, status, admission string
++		updated               time.Time
++		cleaned, hold, borrow bool
++		hasCP, leased         bool
++		cpErr                 string
++		revArg                int
++		wantRelease           bool
++	}{
++		{"running", "running", "held", old, false, false, false, true, false, "exceeds size limit", 7, false},
++		{"queued", "queued", "queued", old, false, false, false, true, false, "exceeds size limit", 7, false},
++		{"cleaned", "failed", "held", old, true, false, false, true, false, "exceeds size limit", 7, false},
++		{"unstarted", "cancelled", "unstarted", old, false, false, false, true, false, "exceeds size limit", 7, false},
++		{"already-released", "waiting", "released", old, false, false, false, true, false, "exceeds size limit", 7, false},
++		{"no-checkpoint", "cancelled", "held", now, false, false, false, false, false, "", 7, false},
++		{"no-error", "cancelled", "held", now, false, false, false, true, false, "", 7, false},
++		{"active-lease", "cancelled", "held", now, false, false, false, true, true, "exceeds size limit", 7, false},
++		{"fresh-failed", "failed", "held", now.Add(-10 * time.Minute), false, false, false, true, false, "exceeds size limit", 7, false},
++		{"fresh-waiting", "waiting", "held", now.Add(-10 * time.Minute), false, false, false, true, false, "exceeds size limit", 7, false},
++		{"stale-revision", "cancelled", "held", now, false, false, false, true, false, "exceeds size limit", 6, false},
++		{"cleanup-hold", "cancelled", "held", old, false, true, false, true, false, "exceeds size limit", 7, false},
++		{"borrowed", "failed", "held", old, false, false, true, true, false, "exceeds size limit", 7, false},
++		{"idle-failed", "failed", "held", old, false, false, false, true, false, "exceeds size limit", 7, true},
++		{"idle-waiting", "waiting", "held", old, false, false, false, true, false, "exceeds size limit", 7, true},
++		{"fresh-cancelled", "cancelled", "held", now, false, false, false, true, false, "exceeds size limit", 7, true},
++		{"legacy-cancelled", "cancelled", "", now, false, false, false, true, false, "exceeds size limit", 7, true},
++	} {
++		t.Run(tc.id, func(t *testing.T) {
++			ec := domain.TelemetryContext{ProjectID: "p1"}
++			if tc.borrow {
++				ec.WorkspaceRunID = "owner-ws"
++			}
++			row := runRow{ID: tc.id, Status: tc.status, AdmissionState: tc.admission, Revision: 7, Updated: &tc.updated, ExecutionContext: jsonBytes(ec)}
++			if tc.cleaned {
++				row.WorkspaceCleaned = &now
++			}
++			if tc.hold {
++				row.CleanupNotBefore = &future
++			}
++			if err := s.DB.Create(&row).Error; err != nil {
++				t.Fatal(err)
++			}
++			if tc.id == "legacy-cancelled" {
++				if err := s.DB.Model(&row).Update("admission_state", nil).Error; err != nil {
++					t.Fatal(err)
++				}
++			}
++			if tc.hasCP {
++				cp := WorkspaceCheckpoint{RunID: tc.id, Error: tc.cpErr, LastUsedAt: tc.updated, SaveFailures: 1}
++				if tc.leased {
++					cp.LeaseToken = "fg-lease"
++					cp.LeaseUntil = &future
++				}
++				if err := s.DB.Create(&cp).Error; err != nil {
++					t.Fatal(err)
++				}
++			}
++			released, err := s.ReleaseFailedCheckpointRunAdmission(row.ID, tc.revArg, now, time.Hour, "slot released")
++			if err != nil || released != tc.wantRelease {
++				t.Fatalf("released=%v, %v, want %v", released, err, tc.wantRelease)
++			}
++			nextRev := tc.revArg
++			if tc.wantRelease {
++				nextRev++
++			}
++			if released, err := s.ReleaseFailedCheckpointRunAdmission(row.ID, nextRev, now, time.Hour, "duplicate"); err != nil || released {
++				t.Fatalf("second release=%v, %v", released, err)
++			}
++			run, _ := s.RunState(row.ID)
++			if tc.wantRelease {
++				if run.AdmissionState != "released" || !run.WorkspaceCleanedAt.IsZero() || run.Revision != 8 ||
++					len(run.Events) != 1 || run.Events[0].Type != "admission.released" || run.Events[0].Message != "slot released" {
++					t.Fatalf("release snapshot: admission=%s, cleaned=%v, revision=%d, events=%+v", run.AdmissionState, run.WorkspaceCleanedAt, run.Revision, run.Events)
++				}
++			} else if run.AdmissionState != tc.admission || run.Revision != 7 || len(run.Events) != 0 {
++				t.Fatalf("guarded run changed: admission=%s, revision=%d, events=%+v", run.AdmissionState, run.Revision, run.Events)
++			}
++		})
++	}
++	var gates int64
++	if err := s.DB.Model(&runAdmissionLockRow{}).Count(&gates).Error; err != nil || gates != 0 {
++		t.Fatalf("release took a bucket lock: %d, %v", gates, err)
++	}
++}
++
+ func admissionRun(id, project string) domain.Run {
+ 	return domain.Run{ID: id, Status: "running", CreatedAt: time.Now().UTC(), ExecutionContext: domain.TelemetryContext{ProjectID: project}, Nodes: map[string]*domain.NodeRun{}}
+ }
+diff --git a/internal/repo/workspace_checkpoints.go b/internal/repo/workspace_checkpoints.go
+index 4c142361be..f41b443f2b 100644
+--- a/internal/repo/workspace_checkpoints.go
++++ b/internal/repo/workspace_checkpoints.go
+@@ -334,11 +334,18 @@ func (r *RunsRepo) ClaimCheckpointWorkspaceCleanup(runID, token string, revision
+ }
+ 
+ func sopWorkspaceIdleAt(run domain.Run, checkpoint WorkspaceCheckpoint, now time.Time) bool {
++	return sopWorkspaceIdleAfter(run, checkpoint, now, time.Hour)
++}
++
++func sopWorkspaceIdleAfter(run domain.Run, checkpoint WorkspaceCheckpoint, now time.Time, timeout time.Duration) bool {
++	if timeout <= 0 {
++		timeout = time.Hour
++	}
+ 	idleSince := run.UpdatedAt
+ 	if checkpoint.LastUsedAt.After(idleSince) {
+ 		idleSince = checkpoint.LastUsedAt
+ 	}
+-	return !idleSince.IsZero() && !now.Before(idleSince.Add(time.Hour))
++	return !idleSince.IsZero() && !now.Before(idleSince.Add(timeout))
+ }
+ 
+ // Recheck the node tree under the top-level row lock. Child activation takes
+diff --git a/internal/runtime/workspace_checkpoint.go b/internal/runtime/workspace_checkpoint.go
+index f3564750b3..8a1b3d8f44 100644
+--- a/internal/runtime/workspace_checkpoint.go
++++ b/internal/runtime/workspace_checkpoint.go
+@@ -97,7 +97,7 @@ func CreateWorkspaceCheckpoint(root string) ([]byte, error) {
+ 
+ func CreateWorkspaceCheckpointContext(ctx context.Context, root string) ([]byte, error) {
+ 	var buffer bytes.Buffer
+-	err := CreateWorkspaceCheckpointToContext(ctx, root, &checkpointBoundedWriter{writer: &buffer, left: WorkspaceCheckpointMaxBytes})
++	err := CreateWorkspaceCheckpointToContext(ctx, root, &checkpointBoundedWriter{writer: &buffer, left: WorkspaceCheckpointMaxBytes, stage: "inline RPC"})
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -124,13 +124,14 @@ func CreateWorkspaceCheckpointToContext(ctx context.Context, root string, destin
+ 		return err
+ 	}
+ 	defer base.Close()
+-	zipped, err := gzip.NewWriterLevel(&checkpointBoundedWriter{writer: destination, left: WorkspaceCheckpointArchiveMaxBytes}, gzip.BestSpeed)
++	zipped, err := gzip.NewWriterLevel(&checkpointBoundedWriter{writer: destination, left: WorkspaceCheckpointArchiveMaxBytes, stage: "compressed archive"}, gzip.BestSpeed)
+ 	if err != nil {
+ 		return err
+ 	}
+-	writer := tar.NewWriter(&checkpointBoundedWriter{writer: zipped, left: workspaceCheckpointExpandedMax})
++	writer := tar.NewWriter(&checkpointBoundedWriter{writer: zipped, left: workspaceCheckpointExpandedMax, stage: "expanded tar"})
+ 	var expanded int64
+ 	entries := 0
++	var largest []CheckpointFileSize
+ 	tracker := &checkpointGitTracker{ctx: ctx, root: root, base: base}
+ 	err = fs.WalkDir(base.FS(), ".", func(path string, entry fs.DirEntry, walkErr error) (err error) {
+ 		if ctxErr := ctx.Err(); ctxErr != nil {
+@@ -195,13 +196,14 @@ func CreateWorkspaceCheckpointToContext(ctx context.Context, root string, destin
+ 		if err != nil {
+ 			return err
+ 		}
++		largest = recordCheckpointFile(largest, path, header.Size)
+ 		entries++
+ 		if entries > 100000 {
+-			return fmt.Errorf("workspace checkpoint exceeds file count limit")
++			return checkpointLimit("archive entries", 100000, int64(entries), "entries")
+ 		}
+ 		expanded += header.Size
+ 		if expanded > workspaceCheckpointExpandedMax {
+-			return fmt.Errorf("workspace checkpoint exceeds expanded size limit")
++			return checkpointLimit("expanded tar", workspaceCheckpointExpandedMax, expanded, "bytes")
+ 		}
+ 		if err = writer.WriteHeader(header); err != nil {
+ 			return err
+@@ -215,13 +217,13 @@ func CreateWorkspaceCheckpointToContext(ctx context.Context, root string, destin
+ 	closeTar := writer.Close()
+ 	closeZip := zipped.Close()
+ 	if err != nil {
+-		return err
++		return checkpointSources(err, largest)
+ 	}
+ 	if closeTar != nil {
+-		return closeTar
++		return checkpointSources(closeTar, largest)
+ 	}
+ 	if closeZip != nil {
+-		return closeZip
++		return checkpointSources(closeZip, largest)
+ 	}
+ 	return nil
+ }
+@@ -483,7 +485,10 @@ func replaceRestoredWorkspaceWithRaceHook(stage, root string, beforeRename func(
+ }
+ 
+ func RestoreWorkspaceCheckpoint(root string, content []byte) error {
+-	if len(content) == 0 || len(content) > WorkspaceCheckpointMaxBytes {
++	if len(content) > WorkspaceCheckpointMaxBytes {
++		return checkpointLimit("inline RPC", WorkspaceCheckpointMaxBytes, int64(len(content)), "bytes")
++	}
++	if len(content) == 0 {
+ 		return fmt.Errorf("invalid workspace checkpoint size")
+ 	}
+ 	return RestoreWorkspaceCheckpointFrom(root, bytes.NewReader(content))
+@@ -568,12 +573,15 @@ func unpackWorkspaceCheckpoint(base *os.Root, source io.Reader) ([]checkpointDir
+ 			return nil, fmt.Errorf("invalid checkpoint entry: %s", path)
+ 		}
+ 		if len(seen) >= 100000 {
+-			return nil, fmt.Errorf("checkpoint exceeds file count limit")
++			return nil, checkpointLimit("archive entries", 100000, int64(len(seen)+1), "entries")
+ 		}
+ 		seen[path] = true
+ 		expanded += header.Size
+-		if header.Size < 0 || expanded > workspaceCheckpointExpandedMax {
+-			return nil, fmt.Errorf("checkpoint expanded size exceeds limit")
++		if header.Size < 0 {
++			return nil, fmt.Errorf("invalid checkpoint entry size")
++		}
++		if expanded > workspaceCheckpointExpandedMax {
++			return nil, checkpointLimit("expanded tar", workspaceCheckpointExpandedMax, expanded, "bytes")
+ 		}
+ 		if err = restoreCheckpointEntry(base, path, header, reader); err != nil {
+ 			return nil, err
+@@ -586,8 +594,11 @@ func unpackWorkspaceCheckpoint(base *os.Root, source io.Reader) ([]checkpointDir
+ 	if _, err = io.Copy(io.Discard, limited); err != nil {
+ 		return nil, err
+ 	}
+-	if limited.N == 0 || compressed.N == 0 {
+-		return nil, fmt.Errorf("checkpoint expanded size exceeds limit")
++	if compressed.N == 0 {
++		return nil, checkpointLimit("compressed archive", WorkspaceCheckpointArchiveMaxBytes, WorkspaceCheckpointArchiveMaxBytes+1, "bytes")
++	}
++	if limited.N == 0 {
++		return nil, checkpointLimit("expanded tar", workspaceCheckpointExpandedMax, workspaceCheckpointExpandedMax+1, "bytes")
+ 	}
+ 	return directories, nil
+ }
+@@ -638,7 +649,10 @@ func EmptyWorkspaceCheckpoint() []byte {
+ }
+ 
+ func ValidateWorkspaceCheckpoint(content []byte) error {
+-	if len(content) == 0 || len(content) > WorkspaceCheckpointMaxBytes {
++	if len(content) > WorkspaceCheckpointMaxBytes {
++		return checkpointLimit("inline RPC", WorkspaceCheckpointMaxBytes, int64(len(content)), "bytes")
++	}
++	if len(content) == 0 {
+ 		return fmt.Errorf("invalid workspace checkpoint size")
+ 	}
+ 	return ValidateWorkspaceCheckpointFrom(bytes.NewReader(content))
+@@ -663,15 +677,37 @@ func ValidateWorkspaceCheckpointFrom(source io.Reader) error {
+ // Bound both compressed bytes in memory and the complete tar stream, including
+ // headers/padding. An archive accepted by capture must fit the restore limit.
+ type checkpointBoundedWriter struct {
+-	writer io.Writer
+-	left   int64
++	writer  io.Writer
++	left    int64
++	written int64
++	stage   string
+ }
+ 
+ func (w *checkpointBoundedWriter) Write(p []byte) (int, error) {
+ 	if int64(len(p)) > w.left {
+-		return 0, fmt.Errorf("workspace checkpoint exceeds size limit; keep original workspace")
++		return 0, checkpointLimit(w.stage, w.left+w.written, w.written+int64(len(p)), "bytes")
+ 	}
+ 	n, err := w.writer.Write(p)
+ 	w.left -= int64(n)
++	w.written += int64(n)
+ 	return n, err
+ }
++
++// IsPermanentWorkspaceCheckpointError reports whether a checkpoint capture
++// failure comes from a workspace limit or unsupported filesystem metadata that
++// retrying unchanged files cannot resolve on its own.
++func IsPermanentWorkspaceCheckpointError(message string) bool {
++	for _, needle := range []string{
++		"workspace checkpoint exceeds size limit",
++		"workspace checkpoint exceeds expanded size limit",
++		"workspace checkpoint exceeds file count limit",
++		"external Git worktree metadata cannot be checkpointed",
++		"unsupported checkpoint file",
++		"git output exceeds limit",
++	} {
++		if strings.Contains(message, needle) {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/internal/runtime/workspace_checkpoint_limits.go b/internal/runtime/workspace_checkpoint_limits.go
+new file mode 100644
+index 0000000000..830cdc1342
+--- /dev/null
++++ b/internal/runtime/workspace_checkpoint_limits.go
+@@ -0,0 +1,79 @@
++package runtime
++
++import (
++	"errors"
++	"fmt"
++	"strings"
++)
++
++// WorkspaceCheckpointLimitError describes a capture/transport bound. LargestFiles
++// contains only relative paths observed before capture stopped, never a second
++// directory scan or an assertion about the entire workspace.
++type WorkspaceCheckpointLimitError struct {
++	Stage        string
++	Limit        int64
++	Observed     int64
++	Unit         string
++	LargestFiles []CheckpointFileSize
++}
++
++type CheckpointFileSize struct {
++	Path  string
++	Bytes int64
++}
++
++func (e *WorkspaceCheckpointLimitError) Error() string {
++	reason := "workspace checkpoint exceeds size limit"
++	if e.Unit == "entries" {
++		reason = "workspace checkpoint exceeds file count limit"
++	}
++	if e.Stage == "expanded tar" {
++		reason = "workspace checkpoint exceeds expanded size limit"
++	}
++	text := fmt.Sprintf("%s (%s: limit=%d %s, observed=%d); keep original workspace", reason, e.Stage, e.Limit, e.Unit, e.Observed)
++	if len(e.LargestFiles) > 0 {
++		var files []string
++		for _, f := range e.LargestFiles {
++			files = append(files, fmt.Sprintf("%q=%d bytes", f.Path, f.Bytes))
++		}
++		text += "; largest observed files: " + strings.Join(files, ", ")
++	}
++	return text
++}
++
++func checkpointLimit(stage string, limit, observed int64, unit string) error {
++	return &WorkspaceCheckpointLimitError{Stage: stage, Limit: limit, Observed: observed, Unit: unit}
++}
++
++// Keep at most five file names; the diagnostic cost does not grow with the
++// number of entries. Quoting in Error prevents file names forging log lines.
++func recordCheckpointFile(largest []CheckpointFileSize, path string, size int64) []CheckpointFileSize {
++	if size <= 0 {
++		return largest
++	}
++	if len(path) > 160 {
++		path = path[:160] + "…"
++	}
++	pos := 0
++	for pos < len(largest) && largest[pos].Bytes >= size {
++		pos++
++	}
++	if pos >= 5 {
++		return largest
++	}
++	largest = append(largest, CheckpointFileSize{})
++	copy(largest[pos+1:], largest[pos:])
++	largest[pos] = CheckpointFileSize{Path: path, Bytes: size}
++	if len(largest) > 5 {
++		largest = largest[:5]
++	}
++	return largest
++}
++
++func checkpointSources(err error, largest []CheckpointFileSize) error {
++	var limit *WorkspaceCheckpointLimitError
++	if errors.As(err, &limit) {
++		limit.LargestFiles = append([]CheckpointFileSize(nil), largest...)
++	}
++	return err
++}
+diff --git a/internal/runtime/workspace_checkpoint_limits_test.go b/internal/runtime/workspace_checkpoint_limits_test.go
+new file mode 100644
+index 0000000000..1641a847ed
+--- /dev/null
++++ b/internal/runtime/workspace_checkpoint_limits_test.go
+@@ -0,0 +1,102 @@
++package runtime
++
++import (
++	"context"
++	"crypto/rand"
++	"errors"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"agentflow/internal/domain"
++)
++
++func TestCheckpointLimitStagesReportExactBudget(t *testing.T) {
++	for _, tc := range []struct {
++		stage string
++		limit int64
++	}{
++		{"inline RPC", WorkspaceCheckpointMaxBytes},
++		{"compressed archive", WorkspaceCheckpointArchiveMaxBytes},
++		{"expanded tar", workspaceCheckpointExpandedMax},
++	} {
++		t.Run(tc.stage, func(t *testing.T) {
++			// Simulate an almost-full stream without allocating multi-GiB fixtures.
++			w := &checkpointBoundedWriter{writer: io.Discard, stage: tc.stage, left: 1, written: tc.limit - 1}
++			n, err := w.Write([]byte("ab"))
++			var limit *WorkspaceCheckpointLimitError
++			if n != 0 || !errors.As(err, &limit) || limit.Stage != tc.stage || limit.Limit != tc.limit || limit.Observed != tc.limit+1 {
++				t.Fatalf("wrong limit: %d, %#v, %v", n, limit, err)
++			}
++			if !IsPermanentWorkspaceCheckpointError(err.Error()) {
++				t.Fatalf("admission release no longer recognizes limit: %v", err)
++			}
++		})
++	}
++}
++
++func TestCheckpointCaptureLimitIncludesBoundedObservedSources(t *testing.T) {
++	root := t.TempDir()
++	data := make([]byte, 4096)
++	if _, err := rand.Read(data); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(root, "large.bin"), data, 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Mkdir(filepath.Join(root, ".agentflow"), 0700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(root, ".agentflow", "private.bin"), data, 0600); err != nil {
++		t.Fatal(err)
++	}
++	err := CreateWorkspaceCheckpointToContext(context.Background(), root, &checkpointBoundedWriter{writer: io.Discard, left: 1024, stage: "inline RPC"})
++	var limit *WorkspaceCheckpointLimitError
++	if !errors.As(err, &limit) || limit.Stage != "inline RPC" || limit.Limit != 1024 {
++		t.Fatalf("capture did not preserve typed error: %v", err)
++	}
++	if len(limit.LargestFiles) != 1 || limit.LargestFiles[0].Path != "large.bin" || limit.LargestFiles[0].Bytes != 4096 {
++		t.Fatalf("wrong sources: %#v", limit.LargestFiles)
++	}
++	if strings.Contains(err.Error(), root) || strings.Contains(err.Error(), "private.bin") {
++		t.Fatalf("diagnostic disclosed excluded/root path: %v", err)
++	}
++	var largest []CheckpointFileSize
++	for i := int64(1); i <= 100; i++ {
++		largest = recordCheckpointFile(largest, "file\nname", i)
++	}
++	if len(largest) != 5 || largest[0].Bytes != 100 || largest[4].Bytes != 96 {
++		t.Fatalf("unbounded or unsorted diagnostic: %#v", largest)
++	}
++	quoted := checkpointSources(checkpointLimit("archive entries", 100000, 100001, "entries"), largest).Error()
++	if strings.Contains(quoted, "\n") || !strings.Contains(quoted, "100000 entries") {
++		t.Fatalf("unsafe/incomplete diagnostic: %s", quoted)
++	}
++}
++
++func TestCheckpointTransferLimitRejectsBeforeWriting(t *testing.T) {
++	root := t.TempDir()
++	p := &CheckpointTransfers{}
++	_, err := p.handle(context.Background(), root, domain.RunnerWorkspaceRequest{Operation: domain.RunnerWorkspaceOperationCheckpointUpload, CheckpointTransfer: &domain.WorkspaceCheckpointTransfer{Size: WorkspaceCheckpointArchiveMaxBytes + 1}})
++	var limit *WorkspaceCheckpointLimitError
++	if !errors.As(err, &limit) || limit.Stage != "compressed archive" {
++		t.Fatalf("wrong manifest error: %v", err)
++	}
++	file, err := os.CreateTemp(t.TempDir(), "transfer-")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer file.Close()
++	p.items = map[string]*checkpointTransfer{"transfer": {runID: "run", root: root, mode: domain.RunnerWorkspaceOperationCheckpointUpload, file: file, used: time.Now(), info: domain.WorkspaceCheckpointTransfer{Size: 8 << 20}}}
++	_, err = p.handle(context.Background(), root, domain.RunnerWorkspaceRequest{RunID: "run", Operation: domain.RunnerWorkspaceOperationCheckpointAppend, CheckpointTransfer: &domain.WorkspaceCheckpointTransfer{ID: "transfer", Data: make([]byte, WorkspaceCheckpointChunkBytes+1)}})
++	if !errors.As(err, &limit) || limit.Stage != "transfer chunk" || limit.Limit != WorkspaceCheckpointChunkBytes {
++		t.Fatalf("wrong chunk error: %v", err)
++	}
++	info, _ := file.Stat()
++	if info.Size() != 0 {
++		t.Fatal("oversized chunk was partially written")
++	}
++}
+diff --git a/internal/runtime/workspace_checkpoint_test.go b/internal/runtime/workspace_checkpoint_test.go
+index 676319216a..2771f19441 100644
+--- a/internal/runtime/workspace_checkpoint_test.go
++++ b/internal/runtime/workspace_checkpoint_test.go
+@@ -501,3 +501,31 @@ func TestReplaceRestoredWorkspaceRollsBackOnConcurrentWrite(t *testing.T) {
+ 		t.Fatalf("stage snapshot leaked into target after rollback: %v", snapErr)
+ 	}
+ }
++
++func TestIsPermanentWorkspaceCheckpointError(t *testing.T) {
++	for _, msg := range []string{
++		"workspace checkpoint exceeds size limit; keep original workspace",
++		"workspace checkpoint request failed (HTTP 409): workspace checkpoint exceeds size limit; keep original workspace",
++		"workspace checkpoint request failed (HTTP 409): workspace checkpoint exceeds expanded size limit",
++		"workspace checkpoint request failed (HTTP 409): workspace checkpoint exceeds file count limit",
++		"workspace checkpoint request failed (HTTP 409): external Git worktree metadata cannot be checkpointed: work/repo/.git",
++		"unsupported checkpoint file: work/sock",
++		"git output exceeds limit",
++	} {
++		if !IsPermanentWorkspaceCheckpointError(msg) {
++			t.Fatalf("expected permanent checkpoint error: %q", msg)
++		}
++	}
++	for _, msg := range []string{
++		"",
++		"runner offline",
++		"workspace checkpoint request failed (HTTP 503): runner workspace unavailable",
++		"file does not exist: a file disappeared during export",
++		"workspace is in use",
++		"workspace terminal is still active",
++	} {
++		if IsPermanentWorkspaceCheckpointError(msg) {
++			t.Fatalf("unexpected permanent checkpoint error: %q", msg)
++		}
++	}
++}
+diff --git a/internal/runtime/workspace_checkpoint_transfer.go b/internal/runtime/workspace_checkpoint_transfer.go
+index 0e72d92e17..f38ee8a065 100644
+--- a/internal/runtime/workspace_checkpoint_transfer.go
++++ b/internal/runtime/workspace_checkpoint_transfer.go
+@@ -111,6 +111,9 @@ func (p *CheckpointTransfers) handle(ctx context.Context, root string, req domai
+ 	info := req.CheckpointTransfer
+ 	if op == domain.RunnerWorkspaceOperationCheckpointExport || op == domain.RunnerWorkspaceOperationCheckpointUpload {
+ 		if op == domain.RunnerWorkspaceOperationCheckpointUpload {
++			if info != nil && info.Size > WorkspaceCheckpointArchiveMaxBytes {
++				return nil, checkpointLimit("compressed archive", WorkspaceCheckpointArchiveMaxBytes, info.Size, "bytes")
++			}
+ 			if info == nil || info.Size <= 0 || info.Size > WorkspaceCheckpointArchiveMaxBytes || len(info.SHA256) != 64 {
+ 				return nil, fmt.Errorf("invalid checkpoint upload manifest")
+ 			}
+@@ -202,6 +205,9 @@ func (p *CheckpointTransfers) handle(ctx context.Context, root string, req domai
+ 		}
+ 		return domain.WorkspaceCheckpointTransfer{ID: info.ID, Offset: info.Offset, Data: data}, nil
+ 	case domain.RunnerWorkspaceOperationCheckpointAppend:
++		if len(info.Data) > WorkspaceCheckpointChunkBytes {
++			return nil, checkpointLimit("transfer chunk", WorkspaceCheckpointChunkBytes, int64(len(info.Data)), "bytes")
++		}
+ 		if item.mode != domain.RunnerWorkspaceOperationCheckpointUpload || len(info.Data) == 0 || len(info.Data) > WorkspaceCheckpointChunkBytes || info.Offset != item.offset || int64(len(info.Data)) > item.info.Size-item.offset {
+ 			return nil, fmt.Errorf("invalid checkpoint chunk offset or size")
+ 		}

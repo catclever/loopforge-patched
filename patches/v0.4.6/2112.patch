@@ -1,0 +1,402 @@
+diff --git a/internal/engine/node_execute.go b/internal/engine/node_execute.go
+index 99025b95d8..8a2406cdc3 100644
+--- a/internal/engine/node_execute.go
++++ b/internal/engine/node_execute.go
+@@ -786,7 +786,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
+ 		}
+ 		return nil
+ 	}); err != nil {
+-		if ctx.Err() != nil || errors.Is(err, gitwork.ErrWorkBranchExists) || !firstRepositoryAgent(wf, node) {
++		if ctx.Err() != nil || errors.Is(err, gitwork.ErrWorkBranchExists) || gitwork.IsAuthError(err) || !firstRepositoryAgent(wf, node) {
+ 			failNode(err, nodeRejects(node))
+ 			return
+ 		}
+diff --git a/internal/engine/repository_cache.go b/internal/engine/repository_cache.go
+index 3b2e1a41e7..cbc80f0100 100644
+--- a/internal/engine/repository_cache.go
++++ b/internal/engine/repository_cache.go
+@@ -18,7 +18,7 @@ func cloneFromRepositoryCache(ctx context.Context, workspace string, repository
+ 		return false, nil
+ 	}
+ 	if err := gitwork.CloneFromRepositoryCache(ctx, root, repository.RepositoryID, remote, branch, workspace, options, cloneWatch(repository)); err != nil {
+-		if procwatch.Stopped(err) || ctx.Err() != nil {
++		if procwatch.Stopped(err) || ctx.Err() != nil || gitwork.IsAuthError(err) {
+ 			return false, err
+ 		}
+ 		log.Printf("repository %s: repository cache unavailable, cloning from origin: %v", repository.RepositoryID, err)
+diff --git a/internal/engine/repository_cache_test.go b/internal/engine/repository_cache_test.go
+new file mode 100644
+index 0000000000..13572116ad
+--- /dev/null
++++ b/internal/engine/repository_cache_test.go
+@@ -0,0 +1,82 @@
++package engine
++
++import (
++	"context"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"agentflow/internal/domain"
++	"agentflow/internal/gitwork"
++	"agentflow/internal/procwatch"
++)
++
++func TestCloneFromRepositoryCachePropagatesAuthError(t *testing.T) {
++	gitBin, err := exec.LookPath("git")
++	if err != nil {
++		t.Fatal(err)
++	}
++	root := t.TempDir()
++	origin := t.TempDir()
++	runGit := func(args ...string) {
++		t.Helper()
++		cmd := exec.Command(gitBin, append([]string{"-C", origin}, args...)...)
++		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
++		if out, err := cmd.CombinedOutput(); err != nil {
++			t.Fatalf("git %v: %v %s", args, err, out)
++		}
++	}
++	runGit("init", "-q", "-b", "main")
++	if err := os.WriteFile(filepath.Join(origin, "a.txt"), []byte("a"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	runGit("add", "a.txt")
++	runGit("commit", "-q", "-m", "init")
++
++	if err := gitwork.CloneFromRepositoryCache(context.Background(), root, "repo-1", "file://"+origin, "main", t.TempDir(), gitwork.CloneOptions{}, procwatch.Options{}); err != nil {
++		t.Fatal(err)
++	}
++
++	bin, stateDir := t.TempDir(), t.TempDir()
++	script := `#!/bin/sh
++case "$*" in
++  *" fetch --progress "*)
++    echo "fatal: could not read Username for 'https://git.example.com': terminal prompts disabled" >&2
++    exit 128
++    ;;
++  *" clone "*)
++    echo "clone" >> "$LOOPFORGE_TEST_STATE/clones"
++    echo "unexpected remote clone" >&2
++    exit 128
++    ;;
++esac
++exec "$LOOPFORGE_TEST_REAL_GIT" "$@"
++`
++	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("LOOPFORGE_TEST_STATE", stateDir)
++	t.Setenv("LOOPFORGE_TEST_REAL_GIT", gitBin)
++	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
++
++	ctx := gitwork.WithRepositoryCache(context.Background(), root)
++	repo := domain.RepositoryContext{
++		RepositoryID: "repo-1",
++		Name:         "demo",
++		CloneURL:     "file://" + origin,
++		BaseBranch:   "main",
++	}
++	err = prepareRepository(ctx, t.TempDir(), repo)
++	if err == nil || !gitwork.IsAuthError(err) {
++		t.Fatalf("prepareRepository error = %v, want auth error", err)
++	}
++	if _, statErr := os.Stat(filepath.Join(stateDir, "clones")); !os.IsNotExist(statErr) {
++		t.Fatalf("expected no fallback remote clone on auth error, but clone ran")
++	}
++	explained := explainGitAuthFailure(err, false)
++	if !gitwork.IsAuthError(explained) || !strings.Contains(explained.Error(), "未配置 Git Token") {
++		t.Fatalf("explained error = %v", explained)
++	}
++}
+diff --git a/internal/engine/repository_workspace.go b/internal/engine/repository_workspace.go
+index 6059e43c77..1126814f5b 100644
+--- a/internal/engine/repository_workspace.go
++++ b/internal/engine/repository_workspace.go
+@@ -237,9 +237,9 @@ func prepareRepository(ctx context.Context, workspace string, repository domain.
+ 	}
+ 	if err := clone(baseBranch, true); err != nil {
+ 		// The retries below recover from a bad --reference cache or an empty
+-		// remote. A clone that stalled, timed out or outlived the caller would
+-		// only repeat the same wait on the same network.
+-		if procwatch.Stopped(err) || ctx.Err() != nil {
++		// remote. A clone that stalled, timed out, failed auth, or outlived the
++		// caller would only repeat the same wait or failure.
++		if procwatch.Stopped(err) || ctx.Err() != nil || gitwork.IsAuthError(err) {
+ 			return err
+ 		}
+ 		if gitwork.UsesSSH(ctx) && !localIsGit {
+diff --git a/internal/gitwork/repository_cache.go b/internal/gitwork/repository_cache.go
+index f8ece502e5..1674ba595e 100644
+--- a/internal/gitwork/repository_cache.go
++++ b/internal/gitwork/repository_cache.go
+@@ -96,6 +96,38 @@ func CloneFromRepositoryCache(ctx context.Context, root, repositoryID, remote, b
+ 	})
+ }
+ 
++var (
++	repositoryCacheRetryDelays = []time.Duration{time.Second, 3 * time.Second}
++	gitAuthErrorPattern        = regexp.MustCompile(`(?i)could not read Username|Authentication failed|HTTP Basic: Access denied|requested URL returned error: 40[13]|Invalid username or password|Permission denied \(publickey\)|Permission denied, please try again`)
++	gitTransientNetworkPattern = regexp.MustCompile(`(?i)Connection reset by peer|Could not resolve host|Temporary failure in name resolution|Name or service not known|Failed to connect|Connection timed out|Operation timed out|Network is unreachable|unexpected EOF|TLS handshake timeout|SSL_ERROR_SYSCALL|Empty reply from server|Recv failure|Send failure|requested URL returned error: (502|503|504)|HTTP/\d(?:\.\d)? (502|503|504)`)
++)
++
++// IsAuthError reports whether err is a Git authentication or authorization failure.
++func IsAuthError(err error) bool {
++	return err != nil && gitAuthErrorPattern.MatchString(err.Error())
++}
++
++// IsTransientNetworkError reports whether err is a transient network or DNS failure.
++func IsTransientNetworkError(err error) bool {
++	return err != nil && gitTransientNetworkPattern.MatchString(err.Error())
++}
++
++func watchWithTransientRetry(ctx context.Context, dir string, watch procwatch.Options, args ...string) (string, error) {
++	for attempt := 0; ; attempt++ {
++		out, err := Watch(ctx, dir, watch, args...)
++		if err == nil || ctx.Err() != nil || procwatch.Stopped(err) || !IsTransientNetworkError(err) || attempt >= len(repositoryCacheRetryDelays) {
++			return out, err
++		}
++		timer := time.NewTimer(repositoryCacheRetryDelays[attempt])
++		select {
++		case <-ctx.Done():
++			timer.Stop()
++			return "", ctx.Err()
++		case <-timer.C:
++		}
++	}
++}
++
+ func refreshLockedCache(ctx context.Context, dir, remote string, watch procwatch.Options) error {
+ 	configured, err := localGitOutput(ctx, "--git-dir", dir, "config", "--local", "--get", "remote.origin.url")
+ 	if err := ctx.Err(); err != nil {
+@@ -105,12 +137,12 @@ func refreshLockedCache(ctx context.Context, dir, remote string, watch procwatch
+ 		return replaceLockedCache(ctx, dir, remote, watch)
+ 	}
+ 	watch.Label = strings.Replace(watch.Label, "克隆", "更新", 1)
+-	if _, err := Watch(ctx, dir, watch, "-C", dir, "fetch", "--progress", "--prune", "--force", "--", remote, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"); err != nil {
++	if _, err := watchWithTransientRetry(ctx, dir, watch, "-C", dir, "fetch", "--progress", "--prune", "--force", "--", remote, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"); err != nil {
+ 		return fmt.Errorf("git fetch: %w", err)
+ 	}
+ 	// Fetch updates refs but leaves the bare repository's symbolic HEAD intact.
+ 	// The subsequent clone uses it to construct origin/HEAD.
+-	advertised, err := Watch(ctx, dir, watch, "-C", dir, "ls-remote", "--symref", "--", remote, "HEAD")
++	advertised, err := watchWithTransientRetry(ctx, dir, watch, "-C", dir, "ls-remote", "--symref", "--", remote, "HEAD")
+ 	if err != nil {
+ 		return fmt.Errorf("git ls-remote HEAD: %w", err)
+ 	}
+diff --git a/internal/gitwork/repository_cache_test.go b/internal/gitwork/repository_cache_test.go
+index 3ceffa387d..dbca040af8 100644
+--- a/internal/gitwork/repository_cache_test.go
++++ b/internal/gitwork/repository_cache_test.go
+@@ -227,3 +227,120 @@ exec "$LOOPFORGE_TEST_REAL_GIT" "$@"
+ 		}
+ 	})
+ }
++
++func TestRepositoryCacheRetriesTransientErrors(t *testing.T) {
++	prev := repositoryCacheRetryDelays
++	repositoryCacheRetryDelays = []time.Duration{time.Millisecond, time.Millisecond}
++	t.Cleanup(func() { repositoryCacheRetryDelays = prev })
++
++	ctx := context.Background()
++	root, origin := t.TempDir(), t.TempDir()
++	cacheTestGit(t, origin, "init", "-q", "-b", "main")
++	cacheTestCommit(t, origin, "a.txt")
++	remote := "file://" + origin
++	if err := CloneFromRepositoryCache(ctx, root, "service", remote, "main", t.TempDir(), CloneOptions{}, procwatch.Options{}); err != nil {
++		t.Fatal(err)
++	}
++	next := cacheTestCommit(t, origin, "b.txt")
++
++	gitBin, err := exec.LookPath("git")
++	if err != nil {
++		t.Fatal(err)
++	}
++	bin := t.TempDir()
++	stateDir := t.TempDir()
++	script := `#!/bin/sh
++case "$*" in
++  *" fetch --progress "*)
++    count_file="$LOOPFORGE_TEST_STATE/fetch_count"
++    n=$(cat "$count_file" 2>/dev/null || echo 0)
++    n=$((n + 1))
++    echo "$n" > "$count_file"
++    if [ "$n" -eq 1 ]; then
++      echo "fatal: unable to access 'https://git.example.com/repo.git/': Recv failure: Connection reset by peer" >&2
++      exit 128
++    fi
++    ;;
++  *" ls-remote --symref "*)
++    count_file="$LOOPFORGE_TEST_STATE/ls_count"
++    n=$(cat "$count_file" 2>/dev/null || echo 0)
++    n=$((n + 1))
++    echo "$n" > "$count_file"
++    if [ "$n" -eq 1 ]; then
++      echo "fatal: unable to access 'https://git.example.com/repo.git/': Could not resolve host: git.example.com" >&2
++      exit 128
++    fi
++    ;;
++esac
++exec "$LOOPFORGE_TEST_REAL_GIT" "$@"
++`
++	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("LOOPFORGE_TEST_STATE", stateDir)
++	t.Setenv("LOOPFORGE_TEST_REAL_GIT", gitBin)
++	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
++
++	workspace := t.TempDir()
++	if err := CloneFromRepositoryCache(ctx, root, "service", remote, "main", workspace, CloneOptions{}, procwatch.Options{}); err != nil {
++		t.Fatalf("expected transient fetch/ls-remote errors to succeed on retry, got: %v", err)
++	}
++	if head := cacheTestGit(t, workspace, "rev-parse", "HEAD"); head != next {
++		t.Fatalf("workspace HEAD = %s, want %s", head, next)
++	}
++	if got, _ := os.ReadFile(filepath.Join(stateDir, "fetch_count")); strings.TrimSpace(string(got)) != "2" {
++		t.Fatalf("fetch attempts = %q, want 2", strings.TrimSpace(string(got)))
++	}
++	if got, _ := os.ReadFile(filepath.Join(stateDir, "ls_count")); strings.TrimSpace(string(got)) != "2" {
++		t.Fatalf("ls-remote attempts = %q, want 2", strings.TrimSpace(string(got)))
++	}
++}
++
++func TestRepositoryCacheDoesNotRetryAuthErrors(t *testing.T) {
++	prev := repositoryCacheRetryDelays
++	repositoryCacheRetryDelays = []time.Duration{time.Millisecond, time.Millisecond}
++	t.Cleanup(func() { repositoryCacheRetryDelays = prev })
++
++	ctx := context.Background()
++	root, origin := t.TempDir(), t.TempDir()
++	cacheTestGit(t, origin, "init", "-q", "-b", "main")
++	cacheTestCommit(t, origin, "a.txt")
++	remote := "file://" + origin
++	if err := CloneFromRepositoryCache(ctx, root, "service", remote, "main", t.TempDir(), CloneOptions{}, procwatch.Options{}); err != nil {
++		t.Fatal(err)
++	}
++
++	gitBin, err := exec.LookPath("git")
++	if err != nil {
++		t.Fatal(err)
++	}
++	bin := t.TempDir()
++	stateDir := t.TempDir()
++	script := `#!/bin/sh
++case "$*" in
++  *" fetch --progress "*)
++    count_file="$LOOPFORGE_TEST_STATE/fetch_count"
++    n=$(cat "$count_file" 2>/dev/null || echo 0)
++    n=$((n + 1))
++    echo "$n" > "$count_file"
++    echo "fatal: could not read Username for 'https://git.example.com': terminal prompts disabled" >&2
++    exit 128
++    ;;
++esac
++exec "$LOOPFORGE_TEST_REAL_GIT" "$@"
++`
++	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("LOOPFORGE_TEST_STATE", stateDir)
++	t.Setenv("LOOPFORGE_TEST_REAL_GIT", gitBin)
++	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
++
++	err = CloneFromRepositoryCache(ctx, root, "service", remote, "main", t.TempDir(), CloneOptions{}, procwatch.Options{})
++	if err == nil || !IsAuthError(err) {
++		t.Fatalf("expected auth error, got %v", err)
++	}
++	if got, _ := os.ReadFile(filepath.Join(stateDir, "fetch_count")); strings.TrimSpace(string(got)) != "1" {
++		t.Fatalf("auth error should not be retried: attempts = %q, want 1", strings.TrimSpace(string(got)))
++	}
++}
+diff --git a/internal/runner/repository_cache.go b/internal/runner/repository_cache.go
+index 63fbdc3ca9..ff0d650d36 100644
+--- a/internal/runner/repository_cache.go
++++ b/internal/runner/repository_cache.go
+@@ -19,7 +19,7 @@ func cloneFromRepositoryCache(ctx context.Context, workspace string, repo *domai
+ 	}
+ 	err := gitwork.CloneFromRepositoryCache(ctx, root, repo.RepositoryID, strings.TrimSpace(repo.CloneURL), repo.Ref, workspace, options, watch)
+ 	if err != nil {
+-		if procwatch.Stopped(err) || ctx.Err() != nil {
++		if procwatch.Stopped(err) || ctx.Err() != nil || gitwork.IsAuthError(err) {
+ 			return false, err
+ 		}
+ 		log.Printf("runner checkout: repository cache of %s unavailable, cloning from origin: %s", repo.RepositoryID, cloneOutput([]byte(err.Error()), repo.GitToken))
+diff --git a/internal/runner/repository_cache_test.go b/internal/runner/repository_cache_test.go
+new file mode 100644
+index 0000000000..5398305dd0
+--- /dev/null
++++ b/internal/runner/repository_cache_test.go
+@@ -0,0 +1,69 @@
++package runner
++
++import (
++	"context"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"testing"
++
++	"agentflow/internal/domain"
++	"agentflow/internal/gitwork"
++	"agentflow/internal/procwatch"
++)
++
++func TestRunnerCloneFromRepositoryCachePropagatesAuthError(t *testing.T) {
++	gitBin, err := exec.LookPath("git")
++	if err != nil {
++		t.Fatal(err)
++	}
++	root := t.TempDir()
++	origin := t.TempDir()
++	runGit := func(args ...string) {
++		t.Helper()
++		cmd := exec.Command(gitBin, append([]string{"-C", origin}, args...)...)
++		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
++		if out, err := cmd.CombinedOutput(); err != nil {
++			t.Fatalf("git %v: %v %s", args, err, out)
++		}
++	}
++	runGit("init", "-q", "-b", "main")
++	if err := os.WriteFile(filepath.Join(origin, "a.txt"), []byte("a"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	runGit("add", "a.txt")
++	runGit("commit", "-q", "-m", "init")
++
++	if err := gitwork.CloneFromRepositoryCache(context.Background(), root, "repo-1", "file://"+origin, "main", t.TempDir(), gitwork.CloneOptions{}, procwatch.Options{}); err != nil {
++		t.Fatal(err)
++	}
++
++	bin := t.TempDir()
++	script := `#!/bin/sh
++case "$*" in
++  *" fetch --progress "*)
++    echo "fatal: Authentication failed for 'https://git.example.com/repo.git/'" >&2
++    exit 128
++    ;;
++esac
++exec "$LOOPFORGE_TEST_REAL_GIT" "$@"
++`
++	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("LOOPFORGE_TEST_REAL_GIT", gitBin)
++	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
++
++	ctx := gitwork.WithRepositoryCache(context.Background(), root)
++	cached, err := cloneFromRepositoryCache(ctx, t.TempDir(), &domain.RunnerRepository{
++		RepositoryID: "repo-1",
++		CloneURL:     "file://" + origin,
++		Ref:          "main",
++	}, gitwork.CloneOptions{}, procwatch.Options{})
++	if cached {
++		t.Fatalf("cached = true, want false")
++	}
++	if err == nil || !gitwork.IsAuthError(err) {
++		t.Fatalf("err = %v, want auth error", err)
++	}
++}
