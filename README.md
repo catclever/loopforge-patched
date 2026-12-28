@@ -15,6 +15,14 @@ Build repository for compiling patched **official release** images of [`Tencent/
 1. Skips any PR whose merge commit is already an ancestor of that release tag.
 2. Applies `patches/<tag>/<pr>.patch` if present, otherwise fetches `pull/<pr>.diff` directly from `Tencent/LoopForge` and verifies it cleanly with `git apply --check`.
 
+The `prs` input is one ordered, space-separated list. Plain numbers refer to upstream `Tencent/LoopForge`; fork PRs use `fork#<number>` and are queried only from `catclever/LoopForge`:
+
+```text
+2112 2163 2174 2198 2209 2221 fork#1 fork#3 fork#4
+```
+
+Fork patches are preferred from `patches/<tag>/fork/<number>.patch`; if absent, the workflow downloads that fork PR's diff. Every patch is checked and applied in list order, with immediate failure on invalid entries, API failures, duplicate/already-applied patches, or failed checks. Upstream PRs retain the merge-commit ancestor skip behavior.
+
 ## 1. Check Your Server Architecture
 
 Run on your deployment server:

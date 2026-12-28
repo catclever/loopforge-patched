@@ -18,7 +18,7 @@ on:
           - linux/arm64
           - linux/amd64,linux/arm64
       prs:
-        description: "Space-separated upstream PR numbers to apply"
+        description: "Ordered PRs: upstream numbers or fork#<number>"
         required: true
         default: "2112 2163 2174 2198 2209 2221"
         type: string
@@ -38,6 +38,7 @@ concurrency:
 
 env:
   UPSTREAM_REPO: "Tencent/LoopForge"
+  FORK_REPO: "catclever/LoopForge"
 
 jobs:
   build:
@@ -83,7 +84,7 @@ jobs:
           path: src
           fetch-depth: 0
 
-      - name: Apply upstream PR patches
+      - name: Apply ordered upstream and fork PR patches
         id: patch
         env:
           GH_TOKEN: ${{ github.token }}
@@ -94,37 +95,7 @@ jobs:
           set -euo pipefail
           UPSTREAM_COMMIT="$(git rev-parse HEAD)"
           echo "commit=${UPSTREAM_COMMIT}" >> "$GITHUB_OUTPUT"
-
-          for pr in ${PRS}; do
-            INFO="$(gh api "repos/${UPSTREAM_REPO}/pulls/${pr}")"
-            MERGED="$(echo "${INFO}" | jq -r .merged)"
-            STATE="$(echo "${INFO}" | jq -r .state)"
-
-            if [[ "${MERGED}" == "true" ]]; then
-              MERGE_SHA="$(echo "${INFO}" | jq -r .merge_commit_sha)"
-              if git cat-file -e "${MERGE_SHA}^{commit}" 2>/dev/null \
-                 && git merge-base --is-ancestor "${MERGE_SHA}" HEAD; then
-                echo "PR #${pr} is already included in ${TAG}, skipping."
-                continue
-              fi
-              echo "PR #${pr} is merged on upstream main but not in ${TAG} yet; still applying."
-            elif [[ "${STATE}" != "open" ]]; then
-              echo "::error::PR #${pr} was closed without merging!"
-              exit 1
-            fi
-
-            BACKPORT_PATCH="../ops/patches/${TAG}/${pr}.patch"
-            if [[ -f "${BACKPORT_PATCH}" ]]; then
-              echo "Applying pinned backport patch ${BACKPORT_PATCH} for PR #${pr}..."
-              git apply --check "${BACKPORT_PATCH}"
-              git apply "${BACKPORT_PATCH}"
-            else
-              echo "Fetching upstream diff for PR #${pr}..."
-              curl -fsSL "https://github.com/${UPSTREAM_REPO}/pull/${pr}.diff" -o "/tmp/pr-${pr}.diff"
-              git apply --check "/tmp/pr-${pr}.diff"
-              git apply "/tmp/pr-${pr}.diff"
-            fi
-          done
+          ../ops/scripts/apply-patches.sh "${TAG}" "${PRS}" ../ops/patches
 
           echo "Applied changes summary:"
           git status -s
