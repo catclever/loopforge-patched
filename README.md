@@ -19,10 +19,10 @@ Build repository for compiling patched **official release** images of [`Tencent/
 The `prs` input defaults to the following ordered, space-separated list. Plain numbers refer to upstream `Tencent/LoopForge`; fork PRs use `fork#<number>` and are queried only from `catclever/LoopForge`:
 
 ```text
-2112 2163 2174 2198 2209 2221 2322 fork#1 fork#3 fork#4
+2112 2163 2174 2198 2209 2221 fork#1 fork#3 fork#4 2322
 ```
 
-The fork additions must follow the upstream patches in order: `fork#1` (external checkpoint/artifact storage), `fork#3` (migration, validation and SQL payload retirement; depends on #1), then `fork#4` (manual checkpoint/artifact reclamation; depends on #3). To build with upstream patches only, supply `2112 2163 2174 2198 2209 2221 2322` as `prs`.
+The fork additions stay contiguous because they depend on each other: `fork#1` (external checkpoint/artifact storage), `fork#3` (migration, validation and SQL payload retirement; depends on #1), then `fork#4` (manual checkpoint/artifact reclamation; depends on #3). To build with upstream patches only, supply `2112 2163 2174 2198 2209 2221 2322` as `prs`.
 
 Fork patches are preferred from `patches/<tag>/fork/<number>.patch`; if absent, the workflow downloads that fork PR's diff. Every patch is checked and applied in list order, with immediate failure on invalid entries, API failures, duplicate/already-applied patches, or failed checks. Upstream PRs retain the merge-commit ancestor skip behavior.
 
