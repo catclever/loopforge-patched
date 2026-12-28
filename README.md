@@ -10,6 +10,7 @@ Build repository for compiling patched **official release** images of [`Tencent/
 - `#2198` — `feat(runtime)`: exclude build/dist/target build output directories from workspace checkpoints (based on #2029)
 - `#2209` — `fix`: 完善工作区归属、失败快照名额释放与助手轮询诊断（包含 `#2200`）
 - `#2221` — `fix(repo)`: 避免 runs 汇总查询触发 MySQL 排序缓冲耗尽
+- `#2322` — `fix(approval)`: 通过 `parentRunId` 关联 child run 与父级 Issue，并按同一 Issue 标记/分组被更新 Run 取代的旧历史审批项
 
 `patches/v0.4.5/*.patch` holds the verified backport patches for `v0.4.5`. For `v0.4.6` and newer releases, the workflow automatically:
 1. Skips any PR whose merge commit is already an ancestor of that release tag.
@@ -18,10 +19,10 @@ Build repository for compiling patched **official release** images of [`Tencent/
 The `prs` input defaults to the following ordered, space-separated list. Plain numbers refer to upstream `Tencent/LoopForge`; fork PRs use `fork#<number>` and are queried only from `catclever/LoopForge`:
 
 ```text
-2112 2163 2174 2198 2209 2221 fork#1 fork#3 fork#4
+2112 2163 2174 2198 2209 2221 2322 fork#1 fork#3 fork#4
 ```
 
-The fork additions must follow the upstream patches in order: `fork#1` (external checkpoint/artifact storage), `fork#3` (migration, validation and SQL payload retirement; depends on #1), then `fork#4` (manual checkpoint/artifact reclamation; depends on #3). To build with upstream patches only, supply `2112 2163 2174 2198 2209 2221` as `prs`.
+The fork additions must follow the upstream patches in order: `fork#1` (external checkpoint/artifact storage), `fork#3` (migration, validation and SQL payload retirement; depends on #1), then `fork#4` (manual checkpoint/artifact reclamation; depends on #3). To build with upstream patches only, supply `2112 2163 2174 2198 2209 2221 2322` as `prs`.
 
 Fork patches are preferred from `patches/<tag>/fork/<number>.patch`; if absent, the workflow downloads that fork PR's diff. Every patch is checked and applied in list order, with immediate failure on invalid entries, API failures, duplicate/already-applied patches, or failed checks. Upstream PRs retain the merge-commit ancestor skip behavior.
 

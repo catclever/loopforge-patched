@@ -3,11 +3,11 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SCRIPT="$ROOT/scripts/apply-patches.sh"
 default_prs=$(sed -n '/^      prs:/,/^      push:/s/^        default: "\(.*\)"/\1/p' "$ROOT/.github/workflows/build.yml")
-[[ "$default_prs" == '2112 2163 2174 2198 2209 2221 fork#1 fork#3 fork#4' ]]
+[[ "$default_prs" == '2112 2163 2174 2198 2209 2221 2322 fork#1 fork#3 fork#4' ]]
 out=$("$SCRIPT" v0.4.6 "$default_prs" /tmp --parse-only)
-expected=$'upstream 2112\nupstream 2163\nupstream 2174\nupstream 2198\nupstream 2209\nupstream 2221\nfork 1\nfork 3\nfork 4'
+expected=$'upstream 2112\nupstream 2163\nupstream 2174\nupstream 2198\nupstream 2209\nupstream 2221\nupstream 2322\nfork 1\nfork 3\nfork 4'
 [[ "$out" == "$expected" ]]
-out=$("$SCRIPT" v0.4.6 '2112 2163 2174 2198 2209 2221' /tmp --parse-only)
+out=$("$SCRIPT" v0.4.6 '2112 2163 2174 2198 2209 2221 2322' /tmp --parse-only)
 [[ "$out" == "${expected%$'\nfork 1\nfork 3\nfork 4'}" ]]
 out=$("$SCRIPT" v0.4.6 '2112 fork#1 2163 fork#3' /tmp --parse-only)
 expected=$'upstream 2112\nfork 1\nupstream 2163\nfork 3'
