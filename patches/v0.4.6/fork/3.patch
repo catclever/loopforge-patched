@@ -1,0 +1,1521 @@
+Source: https://github.com/catclever/LoopForge/pull/3
+Base-commit: b0ca6f4b884d1bc887ff3f1194df235b0095378d
+Source-commit: 2c1abb453354612a10ca9fd3e5fc330ea584abe8
+
+diff --git a/Makefile b/Makefile
+index c9a18d6f..8e65ee8f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -57,6 +57,7 @@ clean-mysql:
+ build: build-chatbot
+ 	mkdir -p bin
+ 	GOCACHE=$(GOCACHE) go build -o bin/agentflow ./cmd/agentflow
++	GOCACHE=$(GOCACHE) go build -o bin/agentflow-storage ./cmd/agentflow-storage
+ 	GOCACHE=$(GOCACHE) go build -o bin/agentflow-mcp ./cmd/agentflow-mcp
+ 	GOCACHE=$(GOCACHE) go build -o bin/agentflow-runner ./cmd/agentflow-runner
+ 	$(MAKE) build-gate-mcp
+diff --git a/cmd/agentflow-storage/main.go b/cmd/agentflow-storage/main.go
+new file mode 100644
+index 00000000..4c059023
+--- /dev/null
++++ b/cmd/agentflow-storage/main.go
+@@ -0,0 +1,123 @@
++// agentflow-storage is explicit administration only. It never starts services,
++// runs schema DDL, or migrates/purges anything on platform startup.
++package main
++
++import (
++	"agentflow/internal/repo"
++	"context"
++	"encoding/json"
++	"flag"
++	"fmt"
++	"io"
++	"os"
++	"time"
++)
++
++func main() {
++	if err := run(os.Args[1:], os.Stdout); err != nil {
++		fmt.Fprintln(os.Stderr, err)
++		os.Exit(1)
++	}
++}
++func run(args []string, out io.Writer) error {
++	if len(args) == 0 {
++		return fmt.Errorf("usage: agentflow-storage inventory|migrate|verify|legacy-purge [flags]")
++	}
++	action := args[0]
++	flags := flag.NewFlagSet("agentflow-storage", flag.ContinueOnError)
++	planPath := flags.String("plan", "", "reviewed inventory plan JSON")
++	output := flags.String("output", "", "inventory output JSON (exclusive creation)")
++	runID := flags.String("run", "", "filter inventory to a run")
++	apply := flags.Bool("apply", false, "explicitly execute the reviewed plan")
++	batch := flags.Int("batch-size", 5, "entries per invocation (1..100)")
++	skip := flags.Int("skip", 0, "resume at this plan entry index")
++	limit := flags.Int("limit", 1000, "maximum inventory entries")
++	rate := flags.Int64("rate-bytes", 10<<20, "copy/read rate in bytes/sec; 0 disables throttling")
++	observation := flags.Duration("observation", 14*24*time.Hour, "SQL retention after successful copy (minimum 1h)")
++	backup := flags.String("backup-id", "", "verified paired DB/store backup identifier for purge")
++	timeout := flags.Duration("timeout", 30*time.Minute, "maximum command duration")
++	if err := flags.Parse(args[1:]); err != nil {
++		return err
++	}
++	if flags.NArg() != 0 || *rate < 0 || *skip < 0 || *timeout <= 0 {
++		return fmt.Errorf("invalid arguments")
++	}
++	if action != "inventory" && action != "migrate" && action != "verify" && action != "legacy-purge" {
++		return fmt.Errorf("unknown action %q", action)
++	}
++	if action != "inventory" && *planPath == "" {
++		return fmt.Errorf("--plan is required")
++	}
++	if action == "inventory" && *apply {
++		return fmt.Errorf("inventory does not accept --apply")
++	}
++	store, err := repo.OpenStorageMaintenance("")
++	if err != nil {
++		return err
++	}
++	defer store.Close()
++	root := os.Getenv("AGENTFLOW_STORAGE_ROOT")
++	if root == "" {
++		root = os.Getenv("AGENTFLOW_WORKSPACE_CHECKPOINT_DIR")
++	}
++	if err := store.ConfigureWorkspaceCheckpointDirectory(root, os.Getenv("AGENTFLOW_WORKSPACE_ROOT")); err != nil {
++		return err
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
++	defer cancel()
++	encoder := json.NewEncoder(out)
++	encoder.SetIndent("", "  ")
++	if action == "inventory" {
++		if *apply {
++			return fmt.Errorf("inventory does not accept --apply")
++		}
++		plan, err := store.StorageInventory(ctx, *runID, *limit)
++		if err != nil {
++			return err
++		}
++		if *output != "" {
++			file, err := os.OpenFile(*output, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
++			if err != nil {
++				return err
++			}
++			defer file.Close()
++			encoder = json.NewEncoder(file)
++			encoder.SetIndent("", "  ")
++		}
++		return encoder.Encode(plan)
++	}
++	if *planPath == "" {
++		return fmt.Errorf("--plan is required; create and review inventory first")
++	}
++	file, err := os.Open(*planPath)
++	if err != nil {
++		return err
++	}
++	defer file.Close()
++	var plan repo.StoragePlan
++	decoder := json.NewDecoder(io.LimitReader(file, 8<<20))
++	decoder.DisallowUnknownFields()
++	if err := decoder.Decode(&plan); err != nil {
++		return err
++	}
++	if *skip > len(plan.Entries) {
++		return fmt.Errorf("skip exceeds plan length")
++	}
++	plan.Entries = plan.Entries[*skip:]
++	opt := repo.StorageOptions{Apply: *apply, Batch: *batch, RateBytes: *rate, Observation: *observation, BackupID: *backup, PurgeEnabled: os.Getenv("AGENTFLOW_STORAGE_LEGACY_PURGE") == "true"}
++	var results []repo.StorageResult
++	switch action {
++	case "migrate":
++		results, err = store.StorageMigrate(ctx, plan, opt)
++	case "verify":
++		results, err = store.StorageVerify(ctx, plan, opt)
++	case "legacy-purge":
++		results, err = store.StorageLegacyPurge(ctx, plan, opt)
++	default:
++		return fmt.Errorf("unknown action %q", action)
++	}
++	if encodeErr := encoder.Encode(results); encodeErr != nil {
++		return encodeErr
++	}
++	return err
++}
+diff --git a/cmd/agentflow-storage/main_test.go b/cmd/agentflow-storage/main_test.go
+new file mode 100644
+index 00000000..e4200290
+--- /dev/null
++++ b/cmd/agentflow-storage/main_test.go
+@@ -0,0 +1,15 @@
++package main
++
++import (
++	"bytes"
++	"testing"
++)
++
++func TestStorageCommandRejectsUnsafeShapeBeforeConnecting(t *testing.T) {
++	t.Setenv("AGENTFLOW_MYSQL_DSN", "")
++	for _, args := range [][]string{nil, {"migrate", "--apply"}, {"legacy-purge", "--apply"}, {"inventory", "--apply"}, {"unknown"}} {
++		if err := run(args, &bytes.Buffer{}); err == nil {
++			t.Fatalf("accepted %v", args)
++		}
++	}
++}
+diff --git a/docs/storage-migration.md b/docs/storage-migration.md
+new file mode 100644
+index 00000000..6f15b8ef
+--- /dev/null
++++ b/docs/storage-migration.md
+@@ -0,0 +1,68 @@
++# Manual storage migration and legacy retirement
++
++Depends on PR1 external storage. Deploy all writers on this version, apply the
++additive schema (058, or platform incremental DDL), and keep the original
++store marker and paired backups. `agentflow-storage` connects without DDL,
++seed, schedulers or automatic migration. No command runs on service startup.
++
++```sh
++agentflow-storage inventory --run RUN --output inventory.json
++agentflow-storage migrate --plan inventory.json                 # dry run
++agentflow-storage migrate --plan inventory.json --apply --batch-size 5
++agentflow-storage verify --plan inventory.json --apply
++# Resume using the SAME plan, recorded transfer states, and --skip N for the
++# next batch. A failed copy restarts that object, not at an arbitrary gzip offset.
++agentflow-storage migrate --plan inventory.json --apply --skip 5
++```
++
++Plans bind exact source generation, digest/size, run/artifact IDs and store
++identity. Inventory materializes bounded metadata, never SQL payload bodies.
++`--limit` is bounded at 10000; filter by run when a larger inventory is refused.
++Both current SQL manifests and retained SQL generations recorded by PR1 are
++included. Copying preserves the original compressed bytes (no repack). Publication
++uses run-locked generation CAS, verifies the installed SHA/size, and validates
++checkpoint tar/gzip structure before exposing the external reference. Saved/last
++used timestamps, run state and workspace binding are not changed by migration.
++
++Read pins and maintenance leases coordinate with downloads, restores, workspace
++use, writers and deletion. Running/queued runs, live execution/workspace leases,
++restoring workspaces, active child runs, readers, another maintenance operation
++and active `run_storage_jobs` backup holds block mutation. Backup holds use
++`kind=backup, phase=active, owner_id=<run>` and a future or null `retain_until`.
++They must be registered by trusted backup orchestration. Expired readers cannot
++continue reading; crashed maintenance guards expire and can be retried. Job
++history remains for audit. There is no automatic expiry/payload cleanup.
++
++New source/target transfers are journaled in `run_storage_transfers`. `copying`
++restarts safely, `published_dual` is idempotently verifiable, and `purging` resumes
++at a transactional chunk cursor. A stale/changed plan is refused rather than
++silently adopted. File/SQL corruption never authorizes deletion.
++
++## Explicit legacy-purge
++
++The default observation period is 14 days after migration (configurable with
++`--observation`, never less than one hour). Keep a verified paired DB/store backup
++and independently test restore. Purge requires all three explicit acknowledgments:
++
++```sh
++agentflow-storage legacy-purge --plan inventory.json            # dry run
++AGENTFLOW_STORAGE_LEGACY_PURGE=true agentflow-storage legacy-purge \
++  --plan inventory.json --apply --backup-id VERIFIED_BACKUP --batch-size 5
++```
++
++Before clearing bytes it rereads/verifies the external object and original SQL
++source under maintenance protection, then clears only that inline archive or
++its exact archive/blob chunk rows. At most four chunks (16 MiB) are deleted per
++transaction with an atomic cursor. Existing tables/columns/manifests are not
++dropped. An interrupted purge can resume from the same plan. The backup ID is an
++operator attestation, not a claim that the tool itself created or validated an
++external backup. `--rate-bytes` throttles reads/copies; chunk deletion transactions
++remain bounded. JSON results report each completed/blocked entry and return a
++nonzero exit for blocked work. Without `--apply`, commands do not create jobs,
++pins or alter DB/file state; `verify --apply` permits read-pin metadata writes.
++
++This is SQL payload retirement, not workspace deletion, file GC, quota management
++or physical InnoDB/binlog shrinkage. Rolling back to a file-aware PR1 binary keeps
++objects readable. An original SQL-only binary is not a safe rollback after
++publication/purge. Migration of malformed/orphaned data is deliberately refused
++for manual investigation; never rewrite checksums just to make a copy pass.
+diff --git a/internal/repo/models.go b/internal/repo/models.go
+index 0f0192c5..fc96178d 100644
+--- a/internal/repo/models.go
++++ b/internal/repo/models.go
+@@ -902,7 +902,7 @@ func allModels() []any {
+ 		workflowRow{}, syncConfigRow{}, scheduleJobRow{}, scheduleJobExecutionRow{}, scheduleJobExecutionStatRow{}, sharedScheduleVersionRow{},
+ 		issueRow{}, issueCommentRow{}, issueImageRow{}, issueAttachmentRow{}, taskRow{},
+ 		runAdmissionLockRow{}, runRow{}, runNodeRow{}, runEventRow{}, runTelemetryRow{}, runLogRow{}, runArtifactRow{}, runArtifactBlobRow{}, runArtifactBlobChunk{}, runEvalRow{}, runIssueAssetRow{},
+-		runPreviewRow{}, previewSessionRow{}, previewBlobRow{}, WorkspaceCheckpoint{}, workspaceCheckpointChunk{}, storageObjectRow{}, storageJobRow{}, storageStoreRow{},
++		runPreviewRow{}, previewSessionRow{}, previewBlobRow{}, WorkspaceCheckpoint{}, workspaceCheckpointChunk{}, storageObjectRow{}, storageJobRow{}, storageStoreRow{}, storageTransferRow{},
+ 		mrDeliveryStateRow{}, definitionRevisionRow{},
+ 		runnerRow{}, runnerTaskRow{}, runnerTaskEventRow{}, userRunnerPrefRow{}, userProjectRunnerPrefRow{}, platformRunnerSettingsRow{},
+ 		assistantSessionRow{}, assistantActivityChunkRow{}, assistantTaskRow{}, assistantGenerationRow{}, assistantSessionReadRow{}, assistantPreferenceRow{}, assistantDiagnosticsRow{},
+diff --git a/internal/repo/repo.go b/internal/repo/repo.go
+index e939432e..e750abe8 100644
+--- a/internal/repo/repo.go
++++ b/internal/repo/repo.go
+@@ -246,7 +246,11 @@ func newStore(db *gorm.DB) *Store {
+ 
+ // Open connects the store to MySQL, which is where all state lives. An empty
+ // DSN is a configuration error, not a reason to invent state somewhere else.
+-func Open(dsn string) (*Store, error) {
++func Open(dsn string) (*Store, error) { return openStore(dsn, true) }
++
++// OpenStorageMaintenance connects without AutoMigrate, seed or startup services.
++func OpenStorageMaintenance(dsn string) (*Store, error) { return openStore(dsn, false) }
++func openStore(dsn string, ddl bool) (*Store, error) {
+ 	dsn = strings.TrimSpace(dsn)
+ 	if dsn == "" {
+ 		dsn = strings.TrimSpace(os.Getenv("AGENTFLOW_MYSQL_DSN"))
+@@ -281,9 +285,11 @@ func Open(dsn string) (*Store, error) {
+ 	// migrator. Schema baselines, data migrations and seed data are NOT run
+ 	// from code: they are plain SQL scripts under migrations/, applied
+ 	// manually by the operator.
+-	if err := autoMigrateIncremental(s.DB); err != nil {
+-		s.Close()
+-		return nil, fmt.Errorf("auto migrate: %w", err)
++	if ddl {
++		if err := autoMigrateIncremental(s.DB); err != nil {
++			s.Close()
++			return nil, fmt.Errorf("auto migrate: %w", err)
++		}
+ 	}
+ 	return s, nil
+ }
+diff --git a/internal/repo/run_artifact_blobs.go b/internal/repo/run_artifact_blobs.go
+index 2d065792..3d69d857 100644
+--- a/internal/repo/run_artifact_blobs.go
++++ b/internal/repo/run_artifact_blobs.go
+@@ -2,8 +2,10 @@ package repo
+ 
+ import (
+ 	"context"
+-	"database/sql"
++	"crypto/sha256"
++	"encoding/hex"
+ 	"errors"
++	"hash"
+ 	"io"
+ 
+ 	"agentflow/internal/domain"
+@@ -46,54 +48,63 @@ func (r *RunsRepo) ArtifactBlob(ctx context.Context, runID, id string) (domain.A
+ }
+ 
+ func (r *RunsRepo) OpenArtifactBlob(ctx context.Context, runID, id string) (domain.ArtifactBlob, io.ReadCloser, error) {
+-	var row runArtifactBlobRow
+-	if err := r.DB.WithContext(ctx).Where("run_id = ? AND id = ?", runID, id).Take(&row).Error; err != nil {
+-		return domain.ArtifactBlob{}, nil, err
+-	}
+-	blob := row.blob()
+-	if row.StorageObjectID != "" {
+-		body, err := r.openArtifactFile(row)
+-		return blob, body, err
+-	}
+-	rows, err := r.DB.WithContext(ctx).Model(&runArtifactBlobChunk{}).Select("data").
+-		Where("run_id = ? AND blob_id = ?", runID, id).Order("sequence").Rows()
+-	if err != nil {
+-		return blob, nil, err
+-	}
+-	return blob, &artifactBlobReader{rows: rows, remaining: blob.Size}, nil
++	var blob domain.ArtifactBlob
++	reader, err := r.pinStorageRead(ctx, runID, func() (io.ReadCloser, error) {
++		var row runArtifactBlobRow
++		if err := r.DB.WithContext(ctx).Where("run_id = ? AND id = ?", runID, id).Take(&row).Error; err != nil {
++			return nil, err
++		}
++		blob = row.blob()
++		if row.StorageObjectID != "" {
++			return r.openArtifactFile(row)
++		}
++		return r.openLegacyArtifact(ctx, row), nil
++	})
++	return blob, reader, err
++}
++func (r *RunsRepo) openLegacyArtifact(ctx context.Context, row runArtifactBlobRow) io.ReadCloser {
++	return io.NopCloser(&artifactBlobReader{repo: r, ctx: ctx, row: row, remaining: row.Size, sum: sha256.New()})
+ }
+ 
+ type artifactBlobReader struct {
+-	rows      *sql.Rows
+-	chunk     []byte
++	repo      *RunsRepo
++	ctx       context.Context
++	row       runArtifactBlobRow
+ 	remaining int64
++	sequence  int
++	chunk     []byte
++	sum       hash.Hash
++	done      bool
+ }
+ 
+ func (r *artifactBlobReader) Read(p []byte) (int, error) {
+ 	if len(p) == 0 {
+ 		return 0, nil
+ 	}
+-	if len(r.chunk) == 0 {
+-		if !r.rows.Next() {
+-			if err := r.rows.Err(); err != nil {
+-				return 0, err
+-			}
+-			if r.remaining != 0 {
+-				return 0, io.ErrUnexpectedEOF
+-			}
+-			return 0, io.EOF
+-		}
+-		if err := r.rows.Scan(&r.chunk); err != nil {
++	if r.done {
++		return 0, io.EOF
++	}
++	if len(r.chunk) == 0 && r.remaining > 0 {
++		var chunk runArtifactBlobChunk
++		if err := r.repo.DB.WithContext(r.ctx).Where("run_id = ? AND blob_id = ? AND sequence = ?", r.row.RunID, r.row.ID, r.sequence).Take(&chunk).Error; err != nil {
+ 			return 0, err
+ 		}
+-		if len(r.chunk) == 0 || int64(len(r.chunk)) > r.remaining {
++		if len(chunk.Data) == 0 || int64(len(chunk.Data)) > r.remaining || len(chunk.Data) > artifactBlobChunkBytes {
+ 			return 0, errors.New("invalid artifact chunk size")
+ 		}
++		r.chunk = chunk.Data
++		r.sequence++
+ 	}
+ 	n := copy(p, r.chunk)
+ 	r.chunk = r.chunk[n:]
+ 	r.remaining -= int64(n)
++	r.sum.Write(p[:n])
++	if r.remaining == 0 {
++		if hex.EncodeToString(r.sum.Sum(nil)) != r.row.Digest {
++			return n, errors.New("legacy artifact checksum mismatch")
++		}
++		r.done = true
++		return n, io.EOF
++	}
+ 	return n, nil
+ }
+-
+-func (r *artifactBlobReader) Close() error { return r.rows.Close() }
+diff --git a/internal/repo/runs.go b/internal/repo/runs.go
+index a08ad4a8..643e5b42 100644
+--- a/internal/repo/runs.go
++++ b/internal/repo/runs.go
+@@ -1422,10 +1422,14 @@ func clipUTF8Column(s string, maxBytes int) string {
+ // re-check keep a queued run from being promoted mid-delete.
+ func (r *RunsRepo) DeleteRun(id string) error {
+ 	return r.DB.Transaction(func(tx *gorm.DB) error {
++
+ 		row, err := r.takeRunForUpdate(tx, id)
+ 		if err != nil {
+ 			return err
+ 		}
++		if err := storageHoldsBlocked(tx, id, ""); err != nil {
++			return err
++		}
+ 		if row.Status == "running" || row.Status == "waiting" || row.Status == "queued" {
+ 			return fmt.Errorf("run %s is %s: cancel it before deleting", id, row.Status)
+ 		}
+@@ -1452,6 +1456,9 @@ func (r *RunsRepo) DeleteRun(id string) error {
+ func (r *RunsRepo) takeRunForUpdate(tx *gorm.DB, id string) (runRow, error) {
+ 	var row runRow
+ 	err := r.locking(tx.Where("id = ?", id)).Take(&row).Error
++	if err == nil {
++		err = storageMaintenanceBlocked(tx, id)
++	}
+ 	return row, err
+ }
+ 
+diff --git a/internal/repo/storage_coordination.go b/internal/repo/storage_coordination.go
+new file mode 100644
+index 00000000..e8369cfc
+--- /dev/null
++++ b/internal/repo/storage_coordination.go
+@@ -0,0 +1,236 @@
++package repo
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"gorm.io/gorm"
++	"io"
++	"sync"
++	"time"
++)
++
++var ErrStorageBusy = errors.New("storage is in use, restoring, pinned, held for backup, or under maintenance")
++
++const storageGuardTTL = 2 * time.Minute
++
++func storageClock(tx *gorm.DB) (time.Time, error) {
++	if tx.Dialector.Name() != "mysql" {
++		return time.Now().UTC(), nil
++	}
++	var t time.Time
++	err := tx.Raw("SELECT UTC_TIMESTAMP(3)").Row().Scan(&t)
++	return t, err
++}
++func storageMaintenanceBlocked(tx *gorm.DB, id string) error {
++	now, err := storageClock(tx)
++	if err != nil {
++		return err
++	}
++	var n int64
++	err = tx.Session(&gorm.Session{NewDB: true}).Model(&storageJobRow{}).Where("owner_id = ? AND kind = ? AND phase = ? AND lease_until > ?", id, "maintenance", "active", now).Count(&n).Error
++	if err != nil {
++		return err
++	}
++	if n != 0 {
++		return ErrStorageBusy
++	}
++	return nil
++}
++func storageHoldsBlocked(tx *gorm.DB, id, except string) error {
++	now, err := storageClock(tx)
++	if err != nil {
++		return err
++	}
++	var n int64
++	err = tx.Session(&gorm.Session{NewDB: true}).Model(&storageJobRow{}).Where("owner_id = ? AND phase = ? AND (lease_token IS NULL OR lease_token <> ?)", id, "active", except).
++		Where("(kind IN ? AND lease_until > ?) OR (kind = ? AND (retain_until IS NULL OR retain_until > ?))", []string{"read", "maintenance"}, now, "backup", now).Count(&n).Error
++	if err != nil {
++		return err
++	}
++	if n != 0 {
++		return ErrStorageBusy
++	}
++	return nil
++}
++func (r *RunsRepo) storageRunIDs(id string) ([]string, error) {
++	var ids []string
++	seen := map[string]bool{}
++	for id != "" {
++		if seen[id] || len(ids) >= 32 {
++			return nil, fmt.Errorf("cyclic workspace ownership")
++		}
++		seen[id] = true
++		var row runRow
++		if err := r.DB.Where("id = ?", id).Take(&row).Error; err != nil {
++			return nil, err
++		}
++		run := runFromRow(row)
++		ids = append([]string{id}, ids...)
++		next := run.ExecutionContext.WorkspaceRunID
++		if next == id || next == "" {
++			next = run.ExecutionContext.ParentRunID
++		}
++		id = next
++	}
++	return ids, nil
++}
++func (r *RunsRepo) rawStorageRun(tx *gorm.DB, id string) (runRow, error) {
++	var row runRow
++	err := r.locking(tx.Where("id = ?", id)).Take(&row).Error
++	return row, err
++}
++
++type storageGuard struct {
++	repo     *RunsRepo
++	token    string
++	ids      []string
++	deadline time.Time
++	mu       sync.Mutex
++	closed   bool
++}
++
++func (r *RunsRepo) beginStorageGuard(ctx context.Context, id, kind, object string) (*storageGuard, error) {
++	ids, err := r.storageRunIDs(id)
++	if err != nil {
++		return nil, err
++	}
++	token, err := storageID("guard-")
++	if err != nil {
++		return nil, err
++	}
++	guard := &storageGuard{repo: r, token: token, ids: ids}
++	err = r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++		now, err := storageClock(tx)
++		if err != nil {
++			return err
++		}
++		until := now.Add(storageGuardTTL)
++		for _, owner := range ids {
++			row, err := r.rawStorageRun(tx, owner)
++			if err != nil {
++				return err
++			}
++			if err := storageMaintenanceBlocked(tx, owner); err != nil {
++				return err
++			}
++			if kind == "maintenance" {
++				if row.Status == "running" || row.Status == "queued" || row.LeaseUntil != nil && row.LeaseUntil.After(now) {
++					return ErrStorageBusy
++				}
++				var cp WorkspaceCheckpoint
++				err := tx.Omit("archive").Where("run_id = ?", owner).Take(&cp).Error
++				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
++					return err
++				}
++				if cp.RestoreStatus == "restoring" || cp.LeaseUntil != nil && cp.LeaseUntil.After(now) {
++					return ErrStorageBusy
++				}
++				busy, err := workspaceSOPRunExists(r.workspaceSOPRuns(tx, owner, []string{"running", "queued"}))
++				if err != nil {
++					return err
++				}
++				if busy {
++					return ErrStorageBusy
++				}
++				if err := storageHoldsBlocked(tx, owner, token); err != nil {
++					return err
++				}
++			}
++			jobID, err := storageID("pin-")
++			if err != nil {
++				return err
++			}
++			job := storageJobRow{ID: jobID, Kind: kind, OwnerID: owner, ObjectID: object, Phase: "active", LeaseToken: token, LeaseUntil: &until, CreatedAt: now, UpdatedAt: now}
++			if err := tx.Create(&job).Error; err != nil {
++				return err
++			}
++		}
++		guard.deadline = time.Now().Add(storageGuardTTL)
++		return nil
++	})
++	return guard, err
++}
++func (g *storageGuard) check(ctx context.Context) error {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if g.closed || time.Now().After(g.deadline) {
++		return ErrStorageBusy
++	}
++	if time.Until(g.deadline) > storageGuardTTL/2 {
++		return ctx.Err()
++	}
++	return g.repo.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++		now, err := storageClock(tx)
++		if err != nil {
++			return err
++		}
++		until := now.Add(storageGuardTTL)
++		res := tx.Model(&storageJobRow{}).Where("lease_token = ? AND phase = ? AND lease_until > ?", g.token, "active", now).Update("lease_until", until)
++		if res.Error != nil {
++			return res.Error
++		}
++		if res.RowsAffected != int64(len(g.ids)) {
++			return ErrStorageBusy
++		}
++		g.deadline = time.Now().Add(storageGuardTTL)
++		return nil
++	})
++}
++func (g *storageGuard) fence(tx *gorm.DB) error {
++	now, err := storageClock(tx)
++	if err != nil {
++		return err
++	}
++	for _, id := range g.ids {
++		if _, err := g.repo.rawStorageRun(tx, id); err != nil {
++			return err
++		}
++	}
++	var n int64
++	err = tx.Session(&gorm.Session{NewDB: true}).Model(&storageJobRow{}).Where("lease_token = ? AND phase = ? AND lease_until > ?", g.token, "active", now).Count(&n).Error
++	if err != nil {
++		return err
++	}
++	if n != int64(len(g.ids)) {
++		return ErrStorageBusy
++	}
++	return nil
++}
++func (g *storageGuard) Close() error {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if g.closed {
++		return nil
++	}
++	g.closed = true
++	return g.repo.DB.Model(&storageJobRow{}).Where("lease_token = ? AND phase = ?", g.token, "active").Update("phase", "closed").Error
++}
++
++type storagePinnedReader struct {
++	io.ReadCloser
++	guard *storageGuard
++	ctx   context.Context
++}
++
++func (p *storagePinnedReader) Read(b []byte) (int, error) {
++	if err := p.guard.check(p.ctx); err != nil {
++		return 0, err
++	}
++	return p.ReadCloser.Read(b)
++}
++func (p *storagePinnedReader) Close() error {
++	return errors.Join(p.ReadCloser.Close(), p.guard.Close())
++}
++func (r *RunsRepo) pinStorageRead(ctx context.Context, run string, open func() (io.ReadCloser, error)) (io.ReadCloser, error) {
++	guard, err := r.beginStorageGuard(ctx, run, "read", "")
++	if err != nil {
++		return nil, err
++	}
++	reader, err := open()
++	if err != nil {
++		guard.Close()
++		return nil, err
++	}
++	return &storagePinnedReader{ReadCloser: reader, guard: guard, ctx: ctx}, nil
++}
+diff --git a/internal/repo/storage_migration.go b/internal/repo/storage_migration.go
+new file mode 100644
+index 00000000..03c03266
+--- /dev/null
++++ b/internal/repo/storage_migration.go
+@@ -0,0 +1,607 @@
++package repo
++
++import (
++	"agentflow/internal/domain"
++	"agentflow/internal/runtime"
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"gorm.io/gorm"
++	"io"
++	"time"
++)
++
++type storageTransferRow struct {
++	ID              string `gorm:"primaryKey;size:64"`
++	Kind            string `gorm:"size:32"`
++	RunID           string `gorm:"size:64;index"`
++	ArtifactID      string `gorm:"size:64"`
++	SourceArchiveID string `gorm:"size:64"`
++	SourceSHA256    string `gorm:"size:64"`
++	SourceBytes     int64
++	SourceChunks    int
++	TargetID        string `gorm:"size:64;index"`
++	State           string `gorm:"size:32;index"`
++	RetainUntil     time.Time
++	VerifiedAt      *time.Time
++	PurgedSequence  int
++	BackupID        string `gorm:"size:128"`
++	CreatedAt       time.Time
++	UpdatedAt       time.Time
++}
++
++func (storageTransferRow) TableName() string { return "run_storage_transfers" }
++
++type StorageEntry struct {
++	Kind       string `json:"kind"`
++	RunID      string `json:"runId"`
++	ArtifactID string `json:"artifactId,omitempty"`
++	Generation int64  `json:"generation"`
++	ObjectID   string `json:"objectId,omitempty"`
++	ArchiveID  string `json:"archiveId,omitempty"`
++	SHA256     string `json:"sha256"`
++	Bytes      int64  `json:"bytes"`
++	Chunks     int    `json:"chunks"`
++	Retained   bool   `json:"retained,omitempty"`
++}
++
++func (e StorageEntry) key() string {
++	b, _ := json.Marshal(e)
++	sum := sha256.Sum256(b)
++	return hex.EncodeToString(sum[:])
++}
++func (e StorageEntry) sourceKey() string {
++	e.Generation = 0
++	e.ObjectID = ""
++	e.Retained = false
++	return e.key()
++}
++
++type StoragePlan struct {
++	Version   int            `json:"version"`
++	ID        string         `json:"id"`
++	StoreID   string         `json:"storeId"`
++	Operation string         `json:"operation"`
++	CreatedAt time.Time      `json:"createdAt"`
++	Entries   []StorageEntry `json:"entries"`
++}
++type StorageOptions struct {
++	Apply        bool
++	Batch        int
++	RateBytes    int64
++	Observation  time.Duration
++	PurgeEnabled bool
++	BackupID     string
++}
++type StorageResult struct {
++	Entry  StorageEntry `json:"entry"`
++	Status string       `json:"status"`
++	Error  string       `json:"error,omitempty"`
++}
++
++// Inventory includes current manifests and retained legacy generations captured
++// by PR1. Only metadata is materialized; payloads are never loaded for planning.
++func (r *RunsRepo) StorageInventory(ctx context.Context, run string, limit int) (StoragePlan, error) {
++	plan := StoragePlan{Version: 1, StoreID: r.checkpointStoreID, Operation: "migrate", CreatedAt: time.Now().UTC()}
++	var err error
++	plan.ID, err = storageID("plan-")
++	if err != nil {
++		return plan, err
++	}
++	if limit <= 0 || limit > 10000 {
++		return plan, fmt.Errorf("inventory limit must be 1..10000")
++	}
++	q := r.DB.WithContext(ctx)
++	if run != "" {
++		q = q.Where("run_id = ?", run)
++	}
++	var checkpoints []WorkspaceCheckpoint
++	if err := q.Omit("archive").Order("run_id").Limit(limit + 1).Find(&checkpoints).Error; err != nil {
++		return plan, err
++	}
++	if len(checkpoints) > limit {
++		return plan, fmt.Errorf("inventory exceeds limit; filter --run or raise --limit")
++	}
++	seen := map[string]bool{}
++	add := func(e StorageEntry) {
++		key := e.sourceKey()
++		if !seen[key] {
++			plan.Entries = append(plan.Entries, e)
++			seen[key] = true
++		}
++	}
++	for _, cp := range checkpoints {
++		if cp.SavedAt == nil || cp.SHA256 == "" {
++			continue
++		}
++		size, err := storageCheckpointBytes(r.DB, cp)
++		if err != nil {
++			return plan, err
++		}
++		add(StorageEntry{Kind: "checkpoint", RunID: cp.RunID, Generation: cp.StorageGeneration, ObjectID: cp.StorageObjectID, ArchiveID: cp.ArchiveID, SHA256: cp.SHA256, Bytes: size, Chunks: cp.ArchiveChunks})
++	}
++	q = r.DB.WithContext(ctx)
++	if run != "" {
++		q = q.Where("run_id = ?", run)
++	}
++	var artifacts []runArtifactBlobRow
++	if err := q.Order("run_id,id").Limit(limit + 1).Find(&artifacts).Error; err != nil {
++		return plan, err
++	}
++	if len(artifacts) > limit {
++		return plan, fmt.Errorf("artifact inventory exceeds limit")
++	}
++	for _, a := range artifacts {
++		add(StorageEntry{Kind: "artifact", RunID: a.RunID, ArtifactID: a.ID, Generation: a.StorageGeneration, ObjectID: a.StorageObjectID, SHA256: a.Digest, Bytes: a.Size, Chunks: int((a.Size + artifactBlobChunkBytes - 1) / artifactBlobChunkBytes)})
++	}
++	var jobs []storageJobRow
++	q = r.DB.WithContext(ctx).Where("owner_type = ? AND source_sha256 <> ?", "checkpoint", "")
++	if run != "" {
++		q = q.Where("owner_id = ?", run)
++	}
++	if err := q.Limit(limit + 1).Find(&jobs).Error; err != nil {
++		return plan, err
++	}
++	if len(jobs) > limit {
++		return plan, fmt.Errorf("retained inventory exceeds limit")
++	}
++	for _, j := range jobs {
++		var count int64
++		q := r.DB.Model(&workspaceCheckpointChunk{}).Where("run_id = ? AND archive_id = ?", j.OwnerID, j.SourceArchiveID)
++		if j.SourceArchiveID != "" {
++			if err := q.Count(&count).Error; err != nil {
++				return plan, err
++			}
++		} else {
++			if err := r.DB.Model(&WorkspaceCheckpoint{}).Where("run_id = ? AND LENGTH(archive) > 0", j.OwnerID).Count(&count).Error; err != nil {
++				return plan, err
++			}
++		}
++		if count > 0 {
++			if j.SourceArchiveID == "" && j.SourceBytes == 0 {
++				var size struct{ Bytes int64 }
++				if err := r.DB.Model(&WorkspaceCheckpoint{}).Select("LENGTH(archive) AS bytes").Where("run_id = ?", j.OwnerID).Scan(&size).Error; err != nil {
++					return plan, err
++				}
++				j.SourceBytes = size.Bytes
++			}
++			add(StorageEntry{Kind: "checkpoint", RunID: j.OwnerID, ArchiveID: j.SourceArchiveID, SHA256: j.SourceSHA256, Bytes: j.SourceBytes, Chunks: j.SourceChunks, Retained: true})
++		}
++	}
++	if len(plan.Entries) > limit {
++		return plan, fmt.Errorf("combined inventory exceeds limit")
++	}
++	return plan, nil
++}
++func (r *RunsRepo) checkStoragePlan(plan StoragePlan, operation string) error {
++	if plan.Version != 1 || plan.StoreID == "" || plan.StoreID != r.checkpointStoreID || plan.Operation != operation || len(plan.Entries) > 10000 {
++		return fmt.Errorf("plan version/store/operation mismatch")
++	}
++	seen := map[string]bool{}
++	for _, e := range plan.Entries {
++		if e.RunID == "" || e.Kind != "checkpoint" && e.Kind != "artifact" || e.Kind == "artifact" && e.ArtifactID == "" || e.Bytes < 0 || e.Bytes > workspaceCheckpointArchiveBytes {
++			return fmt.Errorf("invalid plan entry")
++		}
++		if seen[e.key()] {
++			return fmt.Errorf("duplicate plan entry")
++		}
++		seen[e.key()] = true
++	}
++	return nil
++}
++func (r *RunsRepo) validateStorageEntry(tx *gorm.DB, e StorageEntry) error {
++	if e.Kind == "checkpoint" {
++		var cp WorkspaceCheckpoint
++		if err := tx.Omit("archive").Where("run_id = ?", e.RunID).Take(&cp).Error; err != nil {
++			return err
++		}
++		if e.Retained {
++			var n int64
++			err := tx.Model(&storageJobRow{}).Where("owner_id = ? AND owner_type = ? AND source_sha256 = ? AND source_archive_id = ? AND (source_bytes = ? OR (source_bytes = 0 AND source_archive_id = '')) AND source_chunks = ?", e.RunID, "checkpoint", e.SHA256, e.ArchiveID, e.Bytes, e.Chunks).Count(&n).Error
++			if err != nil {
++				return err
++			}
++			if n == 0 || cp.ArchiveID != e.ArchiveID {
++				return ErrRunDecisionStale
++			}
++			return nil
++		}
++		size, err := storageCheckpointBytes(tx, cp)
++		if err != nil {
++			return err
++		}
++		if cp.StorageGeneration != e.Generation || cp.StorageObjectID != e.ObjectID || cp.SHA256 != e.SHA256 || size != e.Bytes || cp.ArchiveID != e.ArchiveID || cp.ArchiveChunks != e.Chunks {
++			return ErrRunDecisionStale
++		}
++	} else {
++		var row runArtifactBlobRow
++		if err := tx.Where("run_id = ? AND id = ?", e.RunID, e.ArtifactID).Take(&row).Error; err != nil {
++			return err
++		}
++		if row.StorageGeneration != e.Generation || row.StorageObjectID != e.ObjectID || row.Digest != e.SHA256 || row.Size != e.Bytes {
++			return ErrRunDecisionStale
++		}
++	}
++	return nil
++}
++func (r *RunsRepo) openStorageSource(ctx context.Context, e StorageEntry) (io.ReadCloser, error) {
++	if e.ObjectID != "" {
++		if e.Kind == "checkpoint" {
++			return r.openStorageObject(e.ObjectID, e.Kind, e.Bytes, e.SHA256)
++		}
++		return r.openStorageObject(e.ObjectID, e.Kind, e.Bytes, e.SHA256)
++	}
++	if e.Kind == "artifact" {
++		var count int64
++		if err := r.DB.Model(&runArtifactBlobChunk{}).Where("run_id = ? AND blob_id = ?", e.RunID, e.ArtifactID).Count(&count).Error; err != nil {
++			return nil, err
++		}
++		if count != int64((e.Bytes+artifactBlobChunkBytes-1)/artifactBlobChunkBytes) {
++			return nil, fmt.Errorf("legacy artifact chunk count mismatch")
++		}
++		return r.openLegacyArtifact(ctx, runArtifactBlobRow{RunID: e.RunID, ID: e.ArtifactID, Size: e.Bytes, Digest: e.SHA256}), nil
++	}
++	if e.ArchiveID != "" {
++		var count int64
++		if err := r.DB.Model(&workspaceCheckpointChunk{}).Where("run_id = ? AND archive_id = ?", e.RunID, e.ArchiveID).Count(&count).Error; err != nil {
++			return nil, err
++		}
++		if count != int64(e.Chunks) {
++			return nil, fmt.Errorf("legacy checkpoint chunk count mismatch")
++		}
++		if e.Chunks != int((e.Bytes+workspaceCheckpointChunkBytes-1)/workspaceCheckpointChunkBytes) {
++			return nil, fmt.Errorf("invalid legacy chunk manifest")
++		}
++		return io.NopCloser(&workspaceCheckpointReader{repo: r, manifest: WorkspaceCheckpoint{RunID: e.RunID, ArchiveID: e.ArchiveID, ArchiveBytes: e.Bytes, ArchiveChunks: e.Chunks, SHA256: e.SHA256}, hash: sha256.New()}), nil
++	}
++	var row WorkspaceCheckpoint
++	if err := r.DB.WithContext(ctx).Select("archive").Where("run_id = ?", e.RunID).Take(&row).Error; err != nil {
++		return nil, err
++	}
++	sum := sha256.Sum256(row.Archive)
++	if int64(len(row.Archive)) != e.Bytes || hex.EncodeToString(sum[:]) != e.SHA256 {
++		return nil, fmt.Errorf("legacy inline checksum/size mismatch")
++	}
++	return io.NopCloser(bytes.NewReader(row.Archive)), nil
++}
++
++type storageRateReader struct {
++	io.Reader
++	ctx     context.Context
++	guard   *storageGuard
++	rate    int64
++	started time.Time
++	bytes   int64
++}
++
++func (r *storageRateReader) Read(p []byte) (int, error) {
++	if err := r.guard.check(r.ctx); err != nil {
++		return 0, err
++	}
++	if r.rate > 0 {
++		delay := time.Duration(float64(r.bytes)/float64(r.rate)*float64(time.Second)) - time.Since(r.started)
++		if delay > 0 {
++			timer := time.NewTimer(delay)
++			defer timer.Stop()
++			select {
++			case <-r.ctx.Done():
++				return 0, r.ctx.Err()
++			case <-timer.C:
++			}
++		}
++	}
++	if err := r.guard.check(r.ctx); err != nil {
++		return 0, err
++	}
++	n, err := r.Reader.Read(p)
++	r.bytes += int64(n)
++	return n, err
++}
++func (r *RunsRepo) StorageMigrate(ctx context.Context, plan StoragePlan, opt StorageOptions) ([]StorageResult, error) {
++	if err := r.checkStoragePlan(plan, "migrate"); err != nil {
++		return nil, err
++	}
++	if opt.Observation == 0 {
++		opt.Observation = 14 * 24 * time.Hour
++	}
++	if opt.Observation < time.Hour {
++		return nil, fmt.Errorf("observation must be at least one hour")
++	}
++	return r.runStorageEntries(ctx, plan, opt, func(e StorageEntry) error { return r.migrateStorageEntry(ctx, e, opt) })
++}
++func (r *RunsRepo) runStorageEntries(ctx context.Context, plan StoragePlan, opt StorageOptions, fn func(StorageEntry) error) ([]StorageResult, error) {
++	if opt.Batch <= 0 {
++		opt.Batch = 5
++	}
++	if opt.Batch > 100 {
++		return nil, fmt.Errorf("batch exceeds 100")
++	}
++	results := []StorageResult{}
++	var failures []error
++	for _, e := range plan.Entries {
++		if len(results) >= opt.Batch {
++			break
++		}
++		if err := ctx.Err(); err != nil {
++			return results, err
++		}
++		result := StorageResult{Entry: e, Status: "dry-run"}
++		if opt.Apply {
++			err := fn(e)
++			if err != nil {
++				result.Status = "blocked"
++				result.Error = err.Error()
++				failures = append(failures, err)
++			} else {
++				result.Status = "complete"
++			}
++		}
++		results = append(results, result)
++	}
++	return results, errors.Join(failures...)
++}
++func (r *RunsRepo) migrateStorageEntry(ctx context.Context, e StorageEntry, opt StorageOptions) error {
++	if e.ObjectID != "" {
++		return r.verifyStorageEntry(ctx, e)
++	}
++	guard, err := r.beginStorageGuard(ctx, e.RunID, "maintenance", "")
++	if err != nil {
++		return err
++	}
++	defer guard.Close()
++	var transfer storageTransferRow
++	err = r.DB.Where("id = ?", e.sourceKey()).Take(&transfer).Error
++	if err == nil && transfer.State != "copying" {
++		// Restart after publication/ack loss is idempotent and revalidates the file.
++		return r.verifyTransfer(ctx, transfer, guard)
++	}
++	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
++		return err
++	}
++	if err := r.validateStorageEntry(r.DB, e); err != nil {
++		return err
++	}
++	now := time.Now().UTC()
++	if errors.Is(err, gorm.ErrRecordNotFound) {
++		transfer = storageTransferRow{ID: e.sourceKey(), Kind: e.Kind, RunID: e.RunID, ArtifactID: e.ArtifactID, SourceArchiveID: e.ArchiveID, SourceSHA256: e.SHA256, SourceBytes: e.Bytes, SourceChunks: e.Chunks, State: "copying", RetainUntil: now.Add(opt.Observation), CreatedAt: now}
++		if err := r.DB.Create(&transfer).Error; err != nil {
++			return err
++		}
++	}
++	source, err := r.openStorageSource(ctx, e)
++	if err != nil {
++		return err
++	}
++	defer source.Close()
++	rate := &storageRateReader{Reader: source, ctx: ctx, guard: guard, rate: opt.RateBytes, started: time.Now()}
++	limit := int64(workspaceCheckpointArchiveBytes)
++	if e.Kind == "artifact" {
++		limit = domain.MaxSOPArtifactBytes
++	}
++	object, err := r.stageStorageObject(ctx, e.Kind, e.RunID, rate, limit, e.Kind == "artifact")
++	if err != nil {
++		return err
++	}
++	if object.SHA256 != e.SHA256 || object.CompressedBytes != e.Bytes {
++		return fmt.Errorf("migration copied bytes differ from source")
++	}
++	if e.Kind == "checkpoint" {
++		if err := r.validateMigratedCheckpoint(ctx, object); err != nil {
++			return err
++		}
++	}
++	return r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++		if err := guard.fence(tx); err != nil {
++			return err
++		}
++		if err := r.validateStorageEntry(tx, e); err != nil {
++			return err
++		}
++		if !e.Retained {
++			var res *gorm.DB
++			if e.Kind == "checkpoint" {
++				res = tx.Model(&WorkspaceCheckpoint{}).Where("run_id = ? AND storage_generation = ?", e.RunID, e.Generation).Updates(map[string]any{"storage_object_id": object.ID, "storage_generation": e.Generation + 1})
++			} else {
++				res = tx.Model(&runArtifactBlobRow{}).Where("run_id = ? AND id = ? AND storage_generation = ?", e.RunID, e.ArtifactID, e.Generation).Updates(map[string]any{"storage_object_id": object.ID, "storage_generation": e.Generation + 1})
++			}
++			if res.Error != nil {
++				return res.Error
++			}
++			if res.RowsAffected != 1 {
++				return ErrRunDecisionStale
++			}
++		}
++		if err := publishStorageMetadata(tx, object.ID); err != nil {
++			return err
++		}
++		publishedAt, err := storageClock(tx)
++		if err != nil {
++			return err
++		}
++		return tx.Model(&transfer).Updates(map[string]any{"target_id": object.ID, "state": "published_dual", "verified_at": publishedAt, "retain_until": publishedAt.Add(opt.Observation)}).Error
++	})
++}
++func (r *RunsRepo) verifyTransfer(ctx context.Context, t storageTransferRow, guards ...*storageGuard) error {
++	reader, err := r.openStorageObject(t.TargetID, t.Kind, t.SourceBytes, t.SourceSHA256)
++	if err != nil {
++		return err
++	}
++	defer reader.Close()
++	var source io.Reader = checkpointFileContextReader{ctx, reader}
++	if len(guards) > 0 {
++		source = &storageRateReader{Reader: reader, ctx: ctx, guard: guards[0], started: time.Now()}
++	}
++	_, err = io.Copy(io.Discard, source)
++	return err
++}
++func (r *RunsRepo) verifyStorageEntry(ctx context.Context, e StorageEntry) error {
++	guard, err := r.beginStorageGuard(ctx, e.RunID, "read", e.ObjectID)
++	if err != nil {
++		return err
++	}
++	defer guard.Close()
++	if err := r.validateStorageEntry(r.DB, e); err != nil {
++		return err
++	}
++	reader, err := r.openStorageSource(ctx, e)
++	if err != nil {
++		return err
++	}
++	defer reader.Close()
++	_, err = io.Copy(io.Discard, &storageRateReader{Reader: reader, ctx: ctx, guard: guard, started: time.Now()})
++	return err
++}
++func (r *RunsRepo) StorageVerify(ctx context.Context, plan StoragePlan, opt StorageOptions) ([]StorageResult, error) {
++	if err := r.checkStoragePlan(plan, "migrate"); err != nil {
++		return nil, err
++	}
++	return r.runStorageEntries(ctx, plan, opt, func(e StorageEntry) error {
++		var transfer storageTransferRow
++		err := r.DB.Where("id = ?", e.sourceKey()).Take(&transfer).Error
++		if err == nil && transfer.TargetID != "" {
++			guard, err := r.beginStorageGuard(ctx, e.RunID, "read", transfer.TargetID)
++			if err != nil {
++				return err
++			}
++			defer guard.Close()
++			return r.verifyTransfer(ctx, transfer, guard)
++		}
++		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
++			return err
++		}
++		return r.verifyStorageEntry(ctx, e)
++	})
++}
++
++func (r *RunsRepo) validateMigratedCheckpoint(ctx context.Context, object storageObjectRow) error {
++	source, err := r.openStoredFile(object.ID+workspaceCheckpointFileSuffix, object.CompressedBytes, object.SHA256)
++	if err != nil {
++		return err
++	}
++	defer source.Close()
++	return runtime.ValidateWorkspaceCheckpointFrom(checkpointFileContextReader{ctx, source})
++}
++
++// StorageLegacyPurge is disabled unless both the caller and operator enable it.
++// Each transaction deletes at most four legacy chunks and advances the cursor.
++func (r *RunsRepo) StorageLegacyPurge(ctx context.Context, plan StoragePlan, opt StorageOptions) ([]StorageResult, error) {
++	if err := r.checkStoragePlan(plan, "migrate"); err != nil {
++		return nil, err
++	}
++	if opt.Apply && (!opt.PurgeEnabled || opt.BackupID == "" || len(opt.BackupID) > 128) {
++		return nil, fmt.Errorf("legacy purge requires enablement, --apply and a verified paired-backup ID")
++	}
++	return r.runStorageEntries(ctx, plan, opt, func(e StorageEntry) error {
++		guard, err := r.beginStorageGuard(ctx, e.RunID, "maintenance", "")
++		if err != nil {
++			return err
++		}
++		defer guard.Close()
++		var transfer storageTransferRow
++		if err := r.DB.Where("id = ?", e.sourceKey()).Take(&transfer).Error; err != nil {
++			return err
++		}
++		if transfer.State == "purged" {
++			return nil
++		}
++		if transfer.State != "published_dual" && transfer.State != "purging" {
++			return fmt.Errorf("source is not verified/published")
++		}
++		if transfer.RetainUntil.After(time.Now().UTC()) || transfer.VerifiedAt == nil {
++			return fmt.Errorf("observation/verification gate not complete")
++		}
++		if err := r.verifyTransfer(ctx, transfer, guard); err != nil {
++			return err
++		}
++		sourceEntry := StorageEntry{Kind: transfer.Kind, RunID: transfer.RunID, ArtifactID: transfer.ArtifactID, ArchiveID: transfer.SourceArchiveID, SHA256: transfer.SourceSHA256, Bytes: transfer.SourceBytes, Chunks: transfer.SourceChunks}
++		if transfer.State != "purging" {
++			source, err := r.openStorageSource(ctx, sourceEntry)
++			if err != nil {
++				return err
++			}
++			_, readErr := io.Copy(io.Discard, &storageRateReader{Reader: source, ctx: ctx, guard: guard, rate: opt.RateBytes, started: time.Now()})
++			closeErr := source.Close()
++			if err := errors.Join(readErr, closeErr); err != nil {
++				return err
++			}
++		}
++		for {
++			if err := guard.check(ctx); err != nil {
++				return err
++			}
++			done := false
++			err := r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++				if err := guard.fence(tx); err != nil {
++					return err
++				}
++				// The current owner must still have a valid external recovery path.
++				if transfer.Kind == "checkpoint" {
++					var current WorkspaceCheckpoint
++					if err := tx.Omit("archive").Where("run_id = ?", e.RunID).Take(&current).Error; err != nil {
++						return err
++					}
++					if current.StorageObjectID == "" || current.ArchiveID != transfer.SourceArchiveID {
++						return ErrRunDecisionStale
++					}
++				} else {
++					var current runArtifactBlobRow
++					if err := tx.Where("run_id = ? AND id = ?", e.RunID, e.ArtifactID).Take(&current).Error; err != nil {
++						return err
++					}
++					if current.StorageObjectID != transfer.TargetID {
++						return ErrRunDecisionStale
++					}
++				}
++				if transfer.Kind == "checkpoint" && transfer.SourceArchiveID == "" {
++					if err := tx.Model(&WorkspaceCheckpoint{}).Where("run_id = ?", e.RunID).Update("archive", nil).Error; err != nil {
++						return err
++					}
++					done = true
++				} else {
++					table := "run_workspace_checkpoint_chunks"
++					query := tx.Table(table).Where("run_id = ? AND archive_id = ?", e.RunID, transfer.SourceArchiveID)
++					if transfer.Kind == "artifact" {
++						table = "run_artifact_blob_chunks"
++						query = tx.Table(table).Where("run_id = ? AND blob_id = ?", e.RunID, e.ArtifactID)
++					}
++					var sequences []int
++					if err := query.Where("sequence >= ?", transfer.PurgedSequence).Order("sequence").Limit(4).Pluck("sequence", &sequences).Error; err != nil {
++						return err
++					}
++					if len(sequences) > 0 {
++						if err := query.Where("sequence IN ?", sequences).Delete(nil).Error; err != nil {
++							return err
++						}
++						transfer.PurgedSequence = sequences[len(sequences)-1] + 1
++					}
++					done = len(sequences) < 4
++				}
++				state := "purging"
++				if done {
++					state = "purged"
++				}
++				return tx.Model(&transfer).Updates(map[string]any{"state": state, "purged_sequence": transfer.PurgedSequence, "backup_id": opt.BackupID}).Error
++			})
++			if err != nil {
++				return err
++			}
++			if done {
++				return nil
++			}
++			transfer.State = "purging"
++		}
++	})
++}
++
++func storageCheckpointBytes(tx *gorm.DB, cp WorkspaceCheckpoint) (int64, error) {
++	if cp.StorageObjectID != "" || cp.ArchiveID != "" {
++		return cp.ArchiveBytes, nil
++	}
++	var result struct{ Bytes int64 }
++	err := tx.Model(&WorkspaceCheckpoint{}).Select("COALESCE(LENGTH(archive),0) AS bytes").Where("run_id = ?", cp.RunID).Scan(&result).Error
++	return result.Bytes, err
++}
+diff --git a/internal/repo/storage_migration_test.go b/internal/repo/storage_migration_test.go
+new file mode 100644
+index 00000000..8c98826d
+--- /dev/null
++++ b/internal/repo/storage_migration_test.go
+@@ -0,0 +1,178 @@
++package repo
++
++import (
++	"agentflow/internal/runtime"
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"io"
++	"testing"
++	"time"
++)
++
++func migrationFixture(t *testing.T, chunked bool) (*Store, string, StoragePlan, []byte) {
++	t.Helper()
++	s, id, token := externalTestRun(t)
++	archive := runtime.EmptyWorkspaceCheckpoint()
++	if err := seedLegacyCheckpoint(s, id, archive, chunked); err != nil {
++		t.Fatal(err)
++	}
++	if err := s.FinishWorkspaceUse(id, token, time.Now().UTC(), nil, ""); err != nil {
++		t.Fatal(err)
++	}
++	body := []byte("legacy artifact")
++	hash := sha256.Sum256(body)
++	if err := s.DB.Create(&runArtifactBlobRow{RunID: id, ID: "legacy", Size: int64(len(body)), Digest: hex.EncodeToString(hash[:])}).Error; err != nil {
++		t.Fatal(err)
++	}
++	if err := s.DB.Create(&runArtifactBlobChunk{RunID: id, BlobID: "legacy", Data: body}).Error; err != nil {
++		t.Fatal(err)
++	}
++	plan, err := s.StorageInventory(t.Context(), id, 100)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return s, id, plan, archive
++}
++func TestStorageMigrationDryRunCopyVerifyAndExplicitPurge(t *testing.T) {
++	for _, chunked := range []bool{false, true} {
++		t.Run(map[bool]string{false: "inline", true: "chunked"}[chunked], func(t *testing.T) {
++			s, id, plan, archive := migrationFixture(t, chunked)
++			var before int64
++			s.DB.Model(&storageJobRow{}).Count(&before)
++			if _, err := s.StorageMigrate(t.Context(), plan, StorageOptions{}); err != nil {
++				t.Fatal(err)
++			}
++			var after int64
++			s.DB.Model(&storageJobRow{}).Count(&after)
++			if before != after {
++				t.Fatal("dry-run wrote jobs")
++			}
++			opt := StorageOptions{Apply: true, Batch: 10, Observation: time.Hour}
++			if _, err := s.StorageMigrate(t.Context(), plan, opt); err != nil {
++				t.Fatal(err)
++			}
++			if _, err := s.StorageMigrate(t.Context(), plan, opt); err != nil {
++				t.Fatal("resume", err)
++			}
++			got, err := s.WorkspaceCheckpointArchive(id)
++			if err != nil || !bytes.Equal(got, archive) {
++				t.Fatal("bytes not identical", err)
++			}
++			_, reader, err := s.OpenArtifactBlob(t.Context(), id, "legacy")
++			if err != nil {
++				t.Fatal(err)
++			}
++			got, err = io.ReadAll(reader)
++			reader.Close()
++			if err != nil || string(got) != "legacy artifact" {
++				t.Fatal(err)
++			}
++			if _, err := s.StorageVerify(t.Context(), plan, opt); err != nil {
++				t.Fatal(err)
++			}
++			if _, err := s.StorageLegacyPurge(t.Context(), plan, opt); err == nil {
++				t.Fatal("purge enabled by default")
++			}
++			opt.PurgeEnabled = true
++			opt.BackupID = "test-paired-backup"
++			if _, err := s.StorageLegacyPurge(t.Context(), plan, opt); err == nil {
++				t.Fatal("purged before observation deadline")
++			}
++			past := time.Now().Add(-time.Hour)
++			s.DB.Model(&storageTransferRow{}).Where("run_id = ?", id).Update("retain_until", past)
++			if _, err := s.StorageLegacyPurge(t.Context(), plan, opt); err != nil {
++				t.Fatal(err)
++			}
++			if _, err := s.StorageLegacyPurge(t.Context(), plan, opt); err != nil {
++				t.Fatal("purge resume", err)
++			}
++			var cp WorkspaceCheckpoint
++			s.DB.Where("run_id = ?", id).Take(&cp)
++			if len(cp.Archive) != 0 {
++				t.Fatal("inline not cleared")
++			}
++			for _, table := range []string{"run_workspace_checkpoint_chunks", "run_artifact_blob_chunks"} {
++				var n int64
++				s.DB.Table(table).Where("run_id = ?", id).Count(&n)
++				if n != 0 {
++					t.Fatal(table, n)
++				}
++			}
++			got, err = s.WorkspaceCheckpointArchive(id)
++			if err != nil || !bytes.Equal(got, archive) {
++				t.Fatal("file recovery after purge", err)
++			}
++		})
++	}
++}
++func TestStorageMigrationRejectsPinsLeaseHoldStaleAndCorruption(t *testing.T) {
++	s, id, plan, _ := migrationFixture(t, false)
++	opt := StorageOptions{Apply: true, Batch: 10, Observation: time.Hour}
++	reader, err := s.OpenWorkspaceCheckpointArchive(id)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := s.StorageMigrate(t.Context(), plan, opt); err == nil {
++		t.Fatal("migration ignored read pin")
++	}
++	reader.Close()
++	now := time.Now().UTC()
++	hold := storageJobRow{ID: "backup-test", Kind: "backup", OwnerID: id, Phase: "active", CreatedAt: now}
++	s.DB.Create(&hold)
++	if _, err := s.StorageMigrate(t.Context(), plan, opt); err == nil {
++		t.Fatal("backup hold ignored")
++	}
++	s.DB.Model(&hold).Update("phase", "closed")
++	token, err := s.BeginWorkspaceUse(id, now)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := s.StorageMigrate(t.Context(), plan, opt); err == nil {
++		t.Fatal("workspace lease ignored")
++	}
++	s.FinishWorkspaceUse(id, token, now, nil, "")
++	s.DB.Model(&WorkspaceCheckpoint{}).Where("run_id = ?", id).Update("archive", []byte("corrupt"))
++	if _, err := s.StorageMigrate(t.Context(), plan, opt); err == nil {
++		t.Fatal("corrupt source accepted")
++	}
++	var cp WorkspaceCheckpoint
++	s.DB.Where("run_id = ?", id).Take(&cp)
++	if cp.StorageObjectID != "" {
++		t.Fatal("corrupt source published")
++	}
++	plan.StoreID = "other-store"
++	if _, err := s.StorageMigrate(t.Context(), plan, opt); err == nil {
++		t.Fatal("foreign plan accepted")
++	}
++}
++func TestStorageMaintenanceFencesWritersAndExpiredReaders(t *testing.T) {
++	s, id, _, _ := migrationFixture(t, true)
++	guard, err := s.beginStorageGuard(t.Context(), id, "maintenance", "")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := s.BeginWorkspaceUse(id, time.Now()); err == nil {
++		t.Fatal("writer entered maintenance")
++	}
++	if _, err := s.OpenWorkspaceCheckpointArchive(id); err == nil {
++		t.Fatal("reader entered maintenance")
++	}
++	guard.Close()
++	reader, err := s.OpenWorkspaceCheckpointArchive(id)
++	if err != nil {
++		t.Fatal(err)
++	}
++	pin := reader.(*storagePinnedReader)
++	pin.guard.deadline = time.Now().Add(-time.Second)
++	if _, err := io.Copy(io.Discard, reader); err == nil {
++		t.Fatal("expired pin read bytes")
++	}
++	reader.Close()
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	if _, err := s.StorageInventory(ctx, id, 100); err == nil {
++		t.Fatal("cancel ignored")
++	}
++}
+diff --git a/internal/repo/workspace_checkpoint_chunks.go b/internal/repo/workspace_checkpoint_chunks.go
+index 3c4a1bab..4df73237 100644
+--- a/internal/repo/workspace_checkpoint_chunks.go
++++ b/internal/repo/workspace_checkpoint_chunks.go
+@@ -32,6 +32,9 @@ func (r *RunsRepo) SaveWorkspaceCheckpointStream(runID, token string, now time.T
+ }
+ 
+ func (r *RunsRepo) OpenWorkspaceCheckpointArchive(runID string) (io.ReadCloser, error) {
++	return r.pinStorageRead(context.Background(), runID, func() (io.ReadCloser, error) { return r.openWorkspaceCheckpointArchive(runID) })
++}
++func (r *RunsRepo) openWorkspaceCheckpointArchive(runID string) (io.ReadCloser, error) {
+ 	var item WorkspaceCheckpoint
+ 	if err := r.DB.Omit("archive").Where("run_id = ?", runID).Take(&item).Error; err != nil {
+ 		return nil, err
+diff --git a/internal/repo/workspace_checkpoint_files.go b/internal/repo/workspace_checkpoint_files.go
+index 2821d2f2..52b7d3c1 100644
+--- a/internal/repo/workspace_checkpoint_files.go
++++ b/internal/repo/workspace_checkpoint_files.go
+@@ -217,7 +217,7 @@ func publishStorageMetadata(tx *gorm.DB, id string) error {
+ }
+ 
+ func (r *RunsRepo) openWorkspaceCheckpointFile(item WorkspaceCheckpoint) (io.ReadCloser, error) {
+-	if !isStoredFileID(item.StorageObjectID, workspaceCheckpointFilePrefix) || item.ArchiveBytes <= 0 || item.ArchiveBytes > workspaceCheckpointArchiveBytes || item.ArchiveChunks != 0 {
++	if !isStoredFileID(item.StorageObjectID, workspaceCheckpointFilePrefix) || item.ArchiveBytes <= 0 || item.ArchiveBytes > workspaceCheckpointArchiveBytes {
+ 		return nil, fmt.Errorf("工作区快照校验失败：invalid external checkpoint manifest")
+ 	}
+ 	source, err := r.openStorageObject(item.StorageObjectID, "checkpoint", item.ArchiveBytes, item.SHA256)
+diff --git a/migrations/058_storage_transfer_metadata.sql b/migrations/058_storage_transfer_metadata.sql
+new file mode 100644
+index 00000000..fa562858
+--- /dev/null
++++ b/migrations/058_storage_transfer_metadata.sql
+@@ -0,0 +1,11 @@
++-- Additive only. Explicit agentflow-storage commands perform data migration;
++-- neither this DDL nor platform startup copies/deletes payloads.
++CREATE TABLE IF NOT EXISTS run_storage_transfers (
++ id VARCHAR(64) PRIMARY KEY,
++ kind VARCHAR(32), run_id VARCHAR(64), artifact_id VARCHAR(64),
++ source_archive_id VARCHAR(64), source_sha256 VARCHAR(64), source_bytes BIGINT,
++ source_chunks INT, target_id VARCHAR(64), state VARCHAR(32),
++ retain_until DATETIME(3), verified_at DATETIME(3), purged_sequence INT,
++ backup_id VARCHAR(128), created_at DATETIME(3), updated_at DATETIME(3),
++ INDEX idx_storage_transfer_run (run_id), INDEX idx_storage_transfer_target (target_id)
++) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+diff --git a/scripts/build-binaries.sh b/scripts/build-binaries.sh
+index 2d25b5aa..7b587a92 100644
+--- a/scripts/build-binaries.sh
++++ b/scripts/build-binaries.sh
+@@ -56,7 +56,7 @@ build() {
+ printf 'Building with %s parallel jobs\n' "$jobs"
+ if [[ $mode != platform ]]; then
+   printf '\nBuilding agentflow-mcp and loopforge-account for the platform…\n'
+-  build '' ./cmd/agentflow-mcp ./cmd/loopforge-account
++  build '' ./cmd/agentflow-mcp ./cmd/agentflow-storage ./cmd/loopforge-account
+   for target_os in linux darwin; do
+     for target_arch in amd64 arm64; do
+       printf '\nBuilding agentflow-runner and agentflow-gate-mcp (%s/%s)…\n' "$target_os" "$target_arch"

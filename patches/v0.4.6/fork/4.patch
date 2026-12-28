@@ -1,0 +1,644 @@
+Source: https://github.com/catclever/LoopForge/pull/4
+Base-commit: 2c1abb453354612a10ca9fd3e5fc330ea584abe8
+Source-commit: 92a3d0edef94579dd4040db4431a7854928c38eb
+
+diff --git a/cmd/agentflow-storage/main.go b/cmd/agentflow-storage/main.go
+index 4c059023..446e5400 100644
+--- a/cmd/agentflow-storage/main.go
++++ b/cmd/agentflow-storage/main.go
+@@ -21,11 +21,12 @@ func main() {
+ }
+ func run(args []string, out io.Writer) error {
+ 	if len(args) == 0 {
+-		return fmt.Errorf("usage: agentflow-storage inventory|migrate|verify|legacy-purge [flags]")
++		return fmt.Errorf("usage: agentflow-storage inventory|migrate|verify|legacy-purge|reclaim [flags]")
+ 	}
+ 	action := args[0]
+ 	flags := flag.NewFlagSet("agentflow-storage", flag.ContinueOnError)
+ 	planPath := flags.String("plan", "", "reviewed inventory plan JSON")
++	dryRun := flags.Bool("dry-run", false, "generate a reclaim plan or preview without mutation")
+ 	output := flags.String("output", "", "inventory output JSON (exclusive creation)")
+ 	runID := flags.String("run", "", "filter inventory to a run")
+ 	apply := flags.Bool("apply", false, "explicitly execute the reviewed plan")
+@@ -39,13 +40,16 @@ func run(args []string, out io.Writer) error {
+ 	if err := flags.Parse(args[1:]); err != nil {
+ 		return err
+ 	}
++	if *dryRun && *apply {
++		return fmt.Errorf("--dry-run and --apply are mutually exclusive")
++	}
+ 	if flags.NArg() != 0 || *rate < 0 || *skip < 0 || *timeout <= 0 {
+ 		return fmt.Errorf("invalid arguments")
+ 	}
+-	if action != "inventory" && action != "migrate" && action != "verify" && action != "legacy-purge" {
++	if action != "inventory" && action != "migrate" && action != "verify" && action != "legacy-purge" && action != "reclaim" {
+ 		return fmt.Errorf("unknown action %q", action)
+ 	}
+-	if action != "inventory" && *planPath == "" {
++	if action != "inventory" && action != "reclaim" && *planPath == "" {
+ 		return fmt.Errorf("--plan is required")
+ 	}
+ 	if action == "inventory" && *apply {
+@@ -67,11 +71,14 @@ func run(args []string, out io.Writer) error {
+ 	defer cancel()
+ 	encoder := json.NewEncoder(out)
+ 	encoder.SetIndent("", "  ")
+-	if action == "inventory" {
++	if action == "inventory" || action == "reclaim" && !*apply && *planPath == "" {
+ 		if *apply {
+ 			return fmt.Errorf("inventory does not accept --apply")
+ 		}
+ 		plan, err := store.StorageInventory(ctx, *runID, *limit)
++		if action == "reclaim" {
++			plan.Operation = "reclaim"
++		}
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -107,6 +114,8 @@ func run(args []string, out io.Writer) error {
+ 	opt := repo.StorageOptions{Apply: *apply, Batch: *batch, RateBytes: *rate, Observation: *observation, BackupID: *backup, PurgeEnabled: os.Getenv("AGENTFLOW_STORAGE_LEGACY_PURGE") == "true"}
+ 	var results []repo.StorageResult
+ 	switch action {
++	case "reclaim":
++		results, err = store.StorageReclaim(ctx, plan, opt)
+ 	case "migrate":
+ 		results, err = store.StorageMigrate(ctx, plan, opt)
+ 	case "verify":
+diff --git a/docs/storage-reclaim.md b/docs/storage-reclaim.md
+new file mode 100644
+index 00000000..9e554e19
+--- /dev/null
++++ b/docs/storage-reclaim.md
+@@ -0,0 +1,41 @@
++# Reviewed manual snapshot/artifact reclamation
++
++PR3 depends on PR2 (and PR1). It adds **no** periodic expiry or GC service. It
++never deletes workspace directories, run history or schema. It explicitly
++retires the selected recoverable snapshot/artifact and deletes its SQL payload
++and/or immutable external file. This is irreversible without a paired backup.
++
++```sh
++agentflow-storage reclaim --run RUN --dry-run --output reclaim.json
++# Review/narrow entries. Keep the store/operation/fingerprint fields intact.
++agentflow-storage reclaim --plan reclaim.json --dry-run
++agentflow-storage reclaim --plan reclaim.json --apply --batch-size 5
++```
++
++A plan is mandatory for apply. Without apply, planning and preview do not create
++pins/jobs/audit rows or change DB/file state. Use the same plan and `--skip N`
++for the next batch. JSON reports blocked entries and the CLI exits nonzero when
++any selected entry is blocked. The normal `inventory` plan cannot be substituted
++for a reclaim plan: the operation field is checked explicitly.
++
++Every entry is rechecked under ancestor/owner maintenance leases and run locks.
++Active run/workspace leases, running/queued work, active children, restore-in-
++progress, read pins, maintenance, backup holds, copying/purging transfers and
++unexpired migration rollback windows refuse deletion. External objects shared
++by another manifest are refused. The tool does not sweep unknown/orphan files:
++its scope is explicit owner manifests and retained legacy generations in the
++inventory. There is no unguarded force-delete option.
++
++Reclamation first transactionally records `run_storage_reclaims` and makes the
++manifest/object non-recoverable. Checkpoints clear saved_at/SHA validity and set
++storage_reclaimed_at/restore error; legacy bytes are removed only for the exact
++source. External reads fail closed immediately. File unlink and directory fsync
++then complete the audit receipt. Missing files are idempotent; a crash or unlink
++failure leaves a `marked` receipt that can be retried. A completed old plan never
++reclaims a subsequently captured generation. Audit/source identifiers remain.
++
++Only operator-selected entries expire. Inventory does not infer that a current
++checkpoint is disposable from run age, success or workspace_cleaned_at. Before
++applying, verify a paired backup and the owner/run selection. Test this path on
++scratch data. Original SQL-only binaries cannot honor the new tombstone column;
++all writers/readers must be upgraded before manual reclaim is enabled.
+diff --git a/internal/repo/models.go b/internal/repo/models.go
+index fc96178d..38005360 100644
+--- a/internal/repo/models.go
++++ b/internal/repo/models.go
+@@ -902,7 +902,7 @@ func allModels() []any {
+ 		workflowRow{}, syncConfigRow{}, scheduleJobRow{}, scheduleJobExecutionRow{}, scheduleJobExecutionStatRow{}, sharedScheduleVersionRow{},
+ 		issueRow{}, issueCommentRow{}, issueImageRow{}, issueAttachmentRow{}, taskRow{},
+ 		runAdmissionLockRow{}, runRow{}, runNodeRow{}, runEventRow{}, runTelemetryRow{}, runLogRow{}, runArtifactRow{}, runArtifactBlobRow{}, runArtifactBlobChunk{}, runEvalRow{}, runIssueAssetRow{},
+-		runPreviewRow{}, previewSessionRow{}, previewBlobRow{}, WorkspaceCheckpoint{}, workspaceCheckpointChunk{}, storageObjectRow{}, storageJobRow{}, storageStoreRow{}, storageTransferRow{},
++		runPreviewRow{}, previewSessionRow{}, previewBlobRow{}, WorkspaceCheckpoint{}, workspaceCheckpointChunk{}, storageObjectRow{}, storageJobRow{}, storageStoreRow{}, storageTransferRow{}, storageReclaimRow{},
+ 		mrDeliveryStateRow{}, definitionRevisionRow{},
+ 		runnerRow{}, runnerTaskRow{}, runnerTaskEventRow{}, userRunnerPrefRow{}, userProjectRunnerPrefRow{}, platformRunnerSettingsRow{},
+ 		assistantSessionRow{}, assistantActivityChunkRow{}, assistantTaskRow{}, assistantGenerationRow{}, assistantSessionReadRow{}, assistantPreferenceRow{}, assistantDiagnosticsRow{},
+diff --git a/internal/repo/run_artifact_blobs.go b/internal/repo/run_artifact_blobs.go
+index 3d69d857..de054964 100644
+--- a/internal/repo/run_artifact_blobs.go
++++ b/internal/repo/run_artifact_blobs.go
+@@ -7,6 +7,7 @@ import (
+ 	"errors"
+ 	"hash"
+ 	"io"
++	"time"
+ 
+ 	"agentflow/internal/domain"
+ )
+@@ -14,12 +15,13 @@ import (
+ const artifactBlobChunkBytes = 4 << 20
+ 
+ type runArtifactBlobRow struct {
+-	RunID             string `gorm:"primaryKey;size:64"`
+-	ID                string `gorm:"primaryKey;size:64"`
+-	Size              int64
+-	Digest            string `gorm:"size:64"`
+-	StorageObjectID   string `gorm:"column:storage_object_id;size:64;index;default:null"`
+-	StorageGeneration int64  `gorm:"not null;default:0"`
++	StorageReclaimedAt *time.Time
++	RunID              string `gorm:"primaryKey;size:64"`
++	ID                 string `gorm:"primaryKey;size:64"`
++	Size               int64
++	Digest             string `gorm:"size:64"`
++	StorageObjectID    string `gorm:"column:storage_object_id;size:64;index;default:null"`
++	StorageGeneration  int64  `gorm:"not null;default:0"`
+ }
+ 
+ func (runArtifactBlobRow) TableName() string { return "run_artifact_blobs" }
+@@ -44,6 +46,9 @@ func (row runArtifactBlobRow) blob() domain.ArtifactBlob {
+ func (r *RunsRepo) ArtifactBlob(ctx context.Context, runID, id string) (domain.ArtifactBlob, error) {
+ 	var row runArtifactBlobRow
+ 	err := r.DB.WithContext(ctx).Where("run_id = ? AND id = ?", runID, id).Take(&row).Error
++	if err == nil && row.StorageReclaimedAt != nil {
++		return domain.ArtifactBlob{}, ErrStorageReclaimed
++	}
+ 	return row.blob(), err
+ }
+ 
+@@ -54,6 +59,9 @@ func (r *RunsRepo) OpenArtifactBlob(ctx context.Context, runID, id string) (doma
+ 		if err := r.DB.WithContext(ctx).Where("run_id = ? AND id = ?", runID, id).Take(&row).Error; err != nil {
+ 			return nil, err
+ 		}
++		if row.StorageReclaimedAt != nil {
++			return nil, ErrStorageReclaimed
++		}
+ 		blob = row.blob()
+ 		if row.StorageObjectID != "" {
+ 			return r.openArtifactFile(row)
+diff --git a/internal/repo/storage_migration.go b/internal/repo/storage_migration.go
+index 03c03266..b04513ae 100644
+--- a/internal/repo/storage_migration.go
++++ b/internal/repo/storage_migration.go
+@@ -115,7 +115,7 @@ func (r *RunsRepo) StorageInventory(ctx context.Context, run string, limit int)
+ 		}
+ 	}
+ 	for _, cp := range checkpoints {
+-		if cp.SavedAt == nil || cp.SHA256 == "" {
++		if cp.StorageReclaimedAt != nil || cp.SavedAt == nil || cp.SHA256 == "" {
+ 			continue
+ 		}
+ 		size, err := storageCheckpointBytes(r.DB, cp)
+@@ -136,6 +136,9 @@ func (r *RunsRepo) StorageInventory(ctx context.Context, run string, limit int)
+ 		return plan, fmt.Errorf("artifact inventory exceeds limit")
+ 	}
+ 	for _, a := range artifacts {
++		if a.StorageReclaimedAt != nil {
++			continue
++		}
+ 		add(StorageEntry{Kind: "artifact", RunID: a.RunID, ArtifactID: a.ID, Generation: a.StorageGeneration, ObjectID: a.StorageObjectID, SHA256: a.Digest, Bytes: a.Size, Chunks: int((a.Size + artifactBlobChunkBytes - 1) / artifactBlobChunkBytes)})
+ 	}
+ 	var jobs []storageJobRow
+@@ -214,6 +217,9 @@ func (r *RunsRepo) validateStorageEntry(tx *gorm.DB, e StorageEntry) error {
+ 		if err != nil {
+ 			return err
+ 		}
++		if cp.StorageReclaimedAt != nil {
++			return ErrStorageReclaimed
++		}
+ 		if cp.StorageGeneration != e.Generation || cp.StorageObjectID != e.ObjectID || cp.SHA256 != e.SHA256 || size != e.Bytes || cp.ArchiveID != e.ArchiveID || cp.ArchiveChunks != e.Chunks {
+ 			return ErrRunDecisionStale
+ 		}
+@@ -222,6 +228,9 @@ func (r *RunsRepo) validateStorageEntry(tx *gorm.DB, e StorageEntry) error {
+ 		if err := tx.Where("run_id = ? AND id = ?", e.RunID, e.ArtifactID).Take(&row).Error; err != nil {
+ 			return err
+ 		}
++		if row.StorageReclaimedAt != nil {
++			return ErrStorageReclaimed
++		}
+ 		if row.StorageGeneration != e.Generation || row.StorageObjectID != e.ObjectID || row.Digest != e.SHA256 || row.Size != e.Bytes {
+ 			return ErrRunDecisionStale
+ 		}
+diff --git a/internal/repo/storage_reclaim.go b/internal/repo/storage_reclaim.go
+new file mode 100644
+index 00000000..c3eae48c
+--- /dev/null
++++ b/internal/repo/storage_reclaim.go
+@@ -0,0 +1,191 @@
++package repo
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"gorm.io/gorm"
++	"os"
++	"time"
++)
++
++var ErrStorageReclaimed = errors.New("workspace snapshot or artifact was explicitly reclaimed and is not recoverable")
++
++type storageReclaimRow struct {
++	ID         string `gorm:"primaryKey;size:64"`
++	PlanID     string `gorm:"size:64;index"`
++	RunID      string `gorm:"size:64;index"`
++	Kind       string `gorm:"size:32"`
++	ArtifactID string `gorm:"size:64"`
++	ObjectID   string `gorm:"size:64;index"`
++	ArchiveID  string `gorm:"size:64"`
++	SHA256     string `gorm:"size:64"`
++	Bytes      int64
++	State      string `gorm:"size:32;index"`
++	CreatedAt  time.Time
++	UpdatedAt  time.Time
++}
++
++func (storageReclaimRow) TableName() string { return "run_storage_reclaims" }
++
++// Reclaim planning does not acquire leases or mutate the database. The reviewed
++// plan can be narrowed to selected entries; apply revalidates every fingerprint.
++func (r *RunsRepo) StorageReclaimPlan(ctx context.Context, run string, limit int) (StoragePlan, error) {
++	plan, err := r.StorageInventory(ctx, run, limit)
++	plan.Operation = "reclaim"
++	return plan, err
++}
++func (r *RunsRepo) StorageReclaim(ctx context.Context, plan StoragePlan, opt StorageOptions) ([]StorageResult, error) {
++	if err := r.checkStoragePlan(plan, "reclaim"); err != nil {
++		return nil, err
++	}
++	return r.runStorageEntries(ctx, plan, opt, func(e StorageEntry) error { return r.reclaimStorageEntry(ctx, plan.ID, e) })
++}
++func (r *RunsRepo) reclaimStorageEntry(ctx context.Context, planID string, e StorageEntry) error {
++	id := e.key()
++	var receipt storageReclaimRow
++	err := r.DB.Where("id = ?", id).Take(&receipt).Error
++	if err == nil && receipt.State == "complete" {
++		return nil
++	}
++	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
++		return err
++	}
++	guard, err := r.beginStorageGuard(ctx, e.RunID, "maintenance", e.ObjectID)
++	if err != nil {
++		return fmt.Errorf("reclaim owner guard: %w", err)
++	}
++	defer guard.Close()
++	if receipt.State != "marked" {
++		if err := r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++			if err := guard.fence(tx); err != nil {
++				return err
++			}
++			if err := r.validateStorageEntry(tx, e); err != nil {
++				return err
++			}
++			now, err := storageClock(tx)
++			if err != nil {
++				return err
++			}
++			var busy int64
++			if err := tx.Model(&storageTransferRow{}).Where("run_id = ? AND state = ?", e.RunID, "copying").Count(&busy).Error; err != nil {
++				return err
++			}
++			if busy > 0 {
++				return fmt.Errorf("reclaim gate 1: %w", ErrStorageBusy)
++			}
++			if err := tx.Model(&storageTransferRow{}).Where("run_id = ? AND ((state IN ?) OR (state = ? AND retain_until > ?))", e.RunID, []string{"copying", "purging"}, "published_dual", now).Count(&busy).Error; err != nil {
++				return err
++			}
++			if busy > 0 {
++				return fmt.Errorf("reclaim gate 2: %w", ErrStorageBusy)
++			}
++
++			if e.ObjectID != "" {
++				// Only this exact current manifest may reference the object. Another
++				// manifest, backup/transfer hold, or foreign object prevents deletion.
++				var a, b int64
++				if err := tx.Model(&WorkspaceCheckpoint{}).Where("storage_object_id = ?", e.ObjectID).Count(&a).Error; err != nil {
++					return err
++				}
++				if err := tx.Model(&runArtifactBlobRow{}).Where("storage_object_id = ?", e.ObjectID).Count(&b).Error; err != nil {
++					return err
++				}
++				if a+b != 1 {
++					return fmt.Errorf("object reference count %d: %w", a+b, ErrStorageBusy)
++				}
++				if err := tx.Model(&storageTransferRow{}).Where("target_id = ? AND state <> ? AND retain_until > ?", e.ObjectID, "reclaimed", now).Count(&busy).Error; err != nil {
++					return err
++				}
++				if busy > 0 {
++					return fmt.Errorf("object rollback hold: %w", ErrStorageBusy)
++				}
++				var object storageObjectRow
++				if err := r.locking(tx).Where("id = ?", e.ObjectID).Take(&object).Error; err != nil {
++					return err
++				}
++				if object.StoreID != r.checkpointStoreID || object.Kind != e.Kind || object.SHA256 != e.SHA256 || object.CompressedBytes != e.Bytes || object.State != "live" {
++					return ErrRunDecisionStale
++				}
++				if err := tx.Model(&object).Update("state", "reclaimed").Error; err != nil {
++					return err
++				}
++			}
++			if e.Kind == "checkpoint" {
++				if e.ArchiveID == "" {
++					if err := tx.Model(&WorkspaceCheckpoint{}).Where("run_id = ?", e.RunID).Update("archive", nil).Error; err != nil {
++						return err
++					}
++				} else {
++					if err := tx.Where("run_id = ? AND archive_id = ?", e.RunID, e.ArchiveID).Delete(&workspaceCheckpointChunk{}).Error; err != nil {
++						return err
++					}
++				}
++				if !e.Retained {
++					if err := tx.Model(&WorkspaceCheckpoint{}).Where("run_id = ?", e.RunID).Updates(map[string]any{"storage_reclaimed_at": now, "storage_generation": e.Generation + 1, "saved_at": nil, "sha256": "", "restore_status": "failed", "restore_error": ErrStorageReclaimed.Error(), "error": ErrStorageReclaimed.Error()}).Error; err != nil {
++						return err
++					}
++				}
++			} else {
++				if err := tx.Where("run_id = ? AND blob_id = ?", e.RunID, e.ArtifactID).Delete(&runArtifactBlobChunk{}).Error; err != nil {
++					return err
++				}
++				if err := tx.Model(&runArtifactBlobRow{}).Where("run_id = ? AND id = ?", e.RunID, e.ArtifactID).Updates(map[string]any{"storage_reclaimed_at": now, "storage_generation": e.Generation + 1}).Error; err != nil {
++					return err
++				}
++			}
++			receipt = storageReclaimRow{ID: id, PlanID: planID, RunID: e.RunID, Kind: e.Kind, ArtifactID: e.ArtifactID, ObjectID: e.ObjectID, ArchiveID: e.ArchiveID, SHA256: e.SHA256, Bytes: e.Bytes, State: "marked", CreatedAt: now}
++			if err := tx.Create(&receipt).Error; err != nil {
++				return err
++			}
++			// Transfer history remains auditable but is never treated as recovery.
++			return tx.Model(&storageTransferRow{}).Where("id = ? OR (target_id <> '' AND target_id = ?)", e.sourceKey(), e.ObjectID).Update("state", "reclaimed").Error
++		}); err != nil {
++			return err
++		}
++	}
++	// A marked receipt survives unlink failure/crash. Reads already fail closed;
++	// retry removes only the recorded immutable ID, never a newer generation.
++	if e.ObjectID != "" {
++		if err := guard.check(ctx); err != nil {
++			return err
++		}
++		root, err := r.openStorageRoot()
++		if err != nil {
++			return err
++		}
++		defer root.Close()
++		suffix := workspaceCheckpointFileSuffix
++		prefix := workspaceCheckpointFilePrefix
++		if e.Kind == "artifact" {
++			suffix = runArtifactFileSuffix
++			prefix = runArtifactFilePrefix
++		}
++		if !isStoredFileID(receipt.ObjectID, prefix) {
++			return fmt.Errorf("invalid recorded object ID")
++		}
++		name := receipt.ObjectID + suffix
++		info, err := root.Lstat(name)
++		if err == nil && !storageRegularFile(info) {
++			return fmt.Errorf("refusing non-regular reclaim target")
++		}
++		if err != nil && !errors.Is(err, os.ErrNotExist) {
++			return err
++		}
++		if err == nil {
++			if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
++				return err
++			}
++			if err := syncStorageDirectory(root); err != nil {
++				return err
++			}
++		}
++	}
++	return r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++		if err := guard.fence(tx); err != nil {
++			return err
++		}
++		return tx.Model(&receipt).Update("state", "complete").Error
++	})
++}
+diff --git a/internal/repo/storage_reclaim_test.go b/internal/repo/storage_reclaim_test.go
+new file mode 100644
+index 00000000..bc1655d5
+--- /dev/null
++++ b/internal/repo/storage_reclaim_test.go
+@@ -0,0 +1,123 @@
++package repo
++
++import (
++	"bytes"
++	"errors"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++func TestStorageReclaimLegacyAndExternalPlanApplyIdempotency(t *testing.T) {
++	for _, external := range []bool{false, true} {
++		t.Run(map[bool]string{false: "legacy", true: "external"}[external], func(t *testing.T) {
++			s, id, _, _ := migrationFixture(t, true)
++			if external {
++				plan, err := s.StorageInventory(t.Context(), id, 100)
++				if err != nil {
++					t.Fatal(err)
++				}
++				if _, err := s.StorageMigrate(t.Context(), plan, StorageOptions{Apply: true, Batch: 10, Observation: time.Hour}); err != nil {
++					t.Fatal(err)
++				}
++				s.DB.Model(&storageTransferRow{}).Where("run_id = ?", id).Update("retain_until", time.Now().UTC().Add(-time.Hour))
++			}
++
++			plan, err := s.StorageReclaimPlan(t.Context(), id, 100)
++			if err != nil {
++				t.Fatal(err)
++			}
++			var before int64
++			s.DB.Model(&storageReclaimRow{}).Count(&before)
++			if _, err := s.StorageReclaim(t.Context(), plan, StorageOptions{}); err != nil {
++				t.Fatal(err)
++			}
++			var after int64
++			s.DB.Model(&storageReclaimRow{}).Count(&after)
++			if before != after {
++				t.Fatal("dry-run mutated audit")
++			}
++			if _, err := s.StorageReclaim(t.Context(), plan, StorageOptions{Apply: true, Batch: 10}); err != nil {
++				t.Fatal(err)
++			}
++			if _, err := s.WorkspaceCheckpointArchive(id); !errors.Is(err, ErrStorageReclaimed) {
++				t.Fatal("checkpoint still recoverable", err)
++			}
++			if _, err := s.ArtifactBlob(t.Context(), id, "legacy"); !errors.Is(err, ErrStorageReclaimed) {
++				t.Fatal("artifact still valid", err)
++			}
++			cp, _ := s.WorkspaceCheckpoint(id)
++			if cp.SavedAt != nil || cp.SHA256 != "" || cp.StorageReclaimedAt == nil {
++				t.Fatal("legacy validity markers retained")
++			}
++			for _, entry := range plan.Entries {
++				if entry.ObjectID != "" {
++					suffix := workspaceCheckpointFileSuffix
++					if entry.Kind == "artifact" {
++						suffix = runArtifactFileSuffix
++					}
++					if _, err := os.Stat(filepath.Join(s.checkpointDir, entry.ObjectID+suffix)); !errors.Is(err, os.ErrNotExist) {
++						t.Fatal("file retained", err)
++					}
++				}
++			}
++			if _, err := s.StorageReclaim(t.Context(), plan, StorageOptions{Apply: true, Batch: 10}); err != nil {
++				t.Fatal("idempotency", err)
++			}
++			// A stale applied plan cannot erase a newly captured generation.
++			token, err := s.BeginWorkspaceUse(id, time.Now())
++			if err != nil {
++				t.Fatal(err)
++			}
++			data := []byte("new generation")
++			if err := s.SaveWorkspaceCheckpoint(id, token, time.Now(), data); err != nil {
++				t.Fatal(err)
++			}
++			s.FinishWorkspaceUse(id, token, time.Now(), nil, "")
++			if _, err := s.StorageReclaim(t.Context(), plan, StorageOptions{Apply: true, Batch: 10}); err != nil {
++				t.Fatal(err)
++			}
++			got, err := s.WorkspaceCheckpointArchive(id)
++			if err != nil || !bytes.Equal(got, data) {
++				t.Fatal("stale plan erased new generation", err)
++			}
++		})
++	}
++}
++func TestStorageReclaimRefusesReadersRestoresHoldsAndMigration(t *testing.T) {
++	s, id, plan, _ := migrationFixture(t, false)
++	plan.Operation = "reclaim"
++	opt := StorageOptions{Apply: true, Batch: 10}
++	reader, err := s.OpenWorkspaceCheckpointArchive(id)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := s.StorageReclaim(t.Context(), plan, opt); err == nil {
++		t.Fatal("read pin ignored")
++	}
++	reader.Close()
++	s.DB.Model(&WorkspaceCheckpoint{}).Where("run_id = ?", id).Update("restore_status", "restoring")
++	if _, err := s.StorageReclaim(t.Context(), plan, opt); err == nil {
++		t.Fatal("restore ignored")
++	}
++	s.DB.Model(&WorkspaceCheckpoint{}).Where("run_id = ?", id).Update("restore_status", "")
++	job := storageJobRow{ID: "backup-hold", Kind: "backup", OwnerID: id, Phase: "active"}
++	s.DB.Create(&job)
++	if _, err := s.StorageReclaim(t.Context(), plan, opt); err == nil {
++		t.Fatal("backup ignored")
++	}
++	s.DB.Model(&job).Update("phase", "closed")
++	transfer := storageTransferRow{ID: "copy-in-flight", RunID: id, State: "copying"}
++	s.DB.Create(&transfer)
++	if _, err := s.StorageReclaim(t.Context(), plan, opt); err == nil {
++		t.Fatal("migration ignored")
++	}
++	s.DB.Model(&transfer).Update("state", "cancelled")
++	stale := plan
++	stale.Entries = append([]StorageEntry(nil), plan.Entries...)
++	stale.Entries[0].Generation++
++	if _, err := s.StorageReclaim(t.Context(), stale, opt); err == nil {
++		t.Fatal("stale plan ignored")
++	}
++}
+diff --git a/internal/repo/workspace_checkpoint_chunks.go b/internal/repo/workspace_checkpoint_chunks.go
+index 4df73237..daee6185 100644
+--- a/internal/repo/workspace_checkpoint_chunks.go
++++ b/internal/repo/workspace_checkpoint_chunks.go
+@@ -39,6 +39,9 @@ func (r *RunsRepo) openWorkspaceCheckpointArchive(runID string) (io.ReadCloser,
+ 	if err := r.DB.Omit("archive").Where("run_id = ?", runID).Take(&item).Error; err != nil {
+ 		return nil, err
+ 	}
++	if item.StorageReclaimedAt != nil {
++		return nil, ErrStorageReclaimed
++	}
+ 	if item.StorageObjectID != "" {
+ 		return r.openWorkspaceCheckpointFile(item)
+ 	}
+diff --git a/internal/repo/workspace_checkpoint_files.go b/internal/repo/workspace_checkpoint_files.go
+index 52b7d3c1..f46fa5b7 100644
+--- a/internal/repo/workspace_checkpoint_files.go
++++ b/internal/repo/workspace_checkpoint_files.go
+@@ -99,11 +99,15 @@ func (r *RunsRepo) saveWorkspaceCheckpointFile(ctx context.Context, runID, token
+ 				return err
+ 			}
+ 		}
+-		result := tx.Model(&WorkspaceCheckpoint{}).Where("run_id = ? AND lease_token = ? AND storage_generation = ?", runID, token, before.StorageGeneration).Updates(map[string]any{
+-			"storage_object_id": object.ID, "storage_generation": before.StorageGeneration + 1,
++		values := map[string]any{
++			"storage_reclaimed_at": nil, "storage_object_id": object.ID, "storage_generation": before.StorageGeneration + 1,
+ 			"archive_bytes": object.CompressedBytes, "archive_chunks": 0, "sha256": object.SHA256,
+ 			"saved_at": savedAt, "error": "", "save_failures": 0, "save_retry_at": nil,
+-		})
++		}
++		if current.StorageReclaimedAt != nil {
++			values["restore_status"], values["restore_error"], values["restore_started"] = "", "", nil
++		}
++		result := tx.Model(&WorkspaceCheckpoint{}).Where("run_id = ? AND lease_token = ? AND storage_generation = ?", runID, token, before.StorageGeneration).Updates(values)
+ 		if result.Error != nil {
+ 			return result.Error
+ 		}
+diff --git a/internal/repo/workspace_checkpoints.go b/internal/repo/workspace_checkpoints.go
+index d7708de9..0fcb3c2c 100644
+--- a/internal/repo/workspace_checkpoints.go
++++ b/internal/repo/workspace_checkpoints.go
+@@ -18,23 +18,24 @@ import (
+ )
+ 
+ type WorkspaceCheckpoint struct {
+-	StorageObjectID   string     `gorm:"size:64;index;default:null" json:"-"`
+-	StorageGeneration int64      `gorm:"not null;default:0" json:"-"`
+-	ArchiveID         string     `gorm:"size:64" json:"-"`
+-	ArchiveBytes      int64      `json:"-"`
+-	ArchiveChunks     int        `json:"-"`
+-	SaveFailures      int        `json:"-"`
+-	SaveRetryAt       *time.Time `json:"nextSaveAttemptAt,omitempty"`
+-	RunID             string     `gorm:"primaryKey;size:64" json:"-"`
+-	Archive           []byte     `gorm:"type:mediumblob" json:"-"`
+-	SHA256            string     `gorm:"size:64" json:"-"`
+-	LastUsedAt        time.Time  `json:"lastUsedAt"`
+-	SavedAt           *time.Time `json:"savedAt,omitempty"`
+-	FollowUp          bool       `json:"followUp"`
+-	Error             string     `gorm:"type:text" json:"error,omitempty"`
+-	LeaseHandoffID    string     `gorm:"size:64" json:"-"`
+-	LeaseToken        string     `gorm:"size:64" json:"-"`
+-	LeaseUntil        *time.Time `json:"-"`
++	StorageReclaimedAt *time.Time `json:"storageReclaimedAt,omitempty"`
++	StorageObjectID    string     `gorm:"size:64;index;default:null" json:"-"`
++	StorageGeneration  int64      `gorm:"not null;default:0" json:"-"`
++	ArchiveID          string     `gorm:"size:64" json:"-"`
++	ArchiveBytes       int64      `json:"-"`
++	ArchiveChunks      int        `json:"-"`
++	SaveFailures       int        `json:"-"`
++	SaveRetryAt        *time.Time `json:"nextSaveAttemptAt,omitempty"`
++	RunID              string     `gorm:"primaryKey;size:64" json:"-"`
++	Archive            []byte     `gorm:"type:mediumblob" json:"-"`
++	SHA256             string     `gorm:"size:64" json:"-"`
++	LastUsedAt         time.Time  `json:"lastUsedAt"`
++	SavedAt            *time.Time `json:"savedAt,omitempty"`
++	FollowUp           bool       `json:"followUp"`
++	Error              string     `gorm:"type:text" json:"error,omitempty"`
++	LeaseHandoffID     string     `gorm:"size:64" json:"-"`
++	LeaseToken         string     `gorm:"size:64" json:"-"`
++	LeaseUntil         *time.Time `json:"-"`
+ 	// LeaseRenewedAt is when the lease was last taken or renewed, on the
+ 	// database clock on MySQL (see leaseRenewalClock). LeaseUntil is written
+ 	// by the holder's own clock, so it cannot tell another replica how long
+diff --git a/migrations/059_manual_storage_reclaim.sql b/migrations/059_manual_storage_reclaim.sql
+new file mode 100644
+index 00000000..db7411f1
+--- /dev/null
++++ b/migrations/059_manual_storage_reclaim.sql
+@@ -0,0 +1,8 @@
++-- Additive metadata only. No reclaim runs during startup or DDL.
++SET @storage_ddl=IF((SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='run_workspace_checkpoints' AND column_name='storage_reclaimed_at')=0,'ALTER TABLE run_workspace_checkpoints ADD COLUMN storage_reclaimed_at DATETIME(3) NULL','SELECT 1');
++PREPARE storage_stmt FROM @storage_ddl; EXECUTE storage_stmt; DEALLOCATE PREPARE storage_stmt;
++SET @storage_ddl=IF((SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='run_artifact_blobs' AND column_name='storage_reclaimed_at')=0,'ALTER TABLE run_artifact_blobs ADD COLUMN storage_reclaimed_at DATETIME(3) NULL','SELECT 1');
++PREPARE storage_stmt FROM @storage_ddl; EXECUTE storage_stmt; DEALLOCATE PREPARE storage_stmt;
++CREATE TABLE IF NOT EXISTS run_storage_reclaims (
++ id VARCHAR(64) PRIMARY KEY, plan_id VARCHAR(64), run_id VARCHAR(64), kind VARCHAR(32), artifact_id VARCHAR(64), object_id VARCHAR(64), archive_id VARCHAR(64), sha256 VARCHAR(64), bytes BIGINT, state VARCHAR(32), created_at DATETIME(3), updated_at DATETIME(3), INDEX idx_storage_reclaim_run(run_id)
++) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;

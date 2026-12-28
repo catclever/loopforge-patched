@@ -1,0 +1,2 @@
+# Unified diff context prefixes are intentional, including before tabs/blank lines.
+patches/**/*.patch -whitespace

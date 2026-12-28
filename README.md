@@ -15,13 +15,17 @@ Build repository for compiling patched **official release** images of [`Tencent/
 1. Skips any PR whose merge commit is already an ancestor of that release tag.
 2. Applies `patches/<tag>/<pr>.patch` if present, otherwise fetches `pull/<pr>.diff` directly from `Tencent/LoopForge` and verifies it cleanly with `git apply --check`.
 
-The `prs` input is one ordered, space-separated list. Plain numbers refer to upstream `Tencent/LoopForge`; fork PRs use `fork#<number>` and are queried only from `catclever/LoopForge`:
+The `prs` input defaults to the following ordered, space-separated list. Plain numbers refer to upstream `Tencent/LoopForge`; fork PRs use `fork#<number>` and are queried only from `catclever/LoopForge`:
 
 ```text
 2112 2163 2174 2198 2209 2221 fork#1 fork#3 fork#4
 ```
 
+The fork additions must follow the upstream patches in order: `fork#1` (external checkpoint/artifact storage), `fork#3` (migration, validation and SQL payload retirement; depends on #1), then `fork#4` (manual checkpoint/artifact reclamation; depends on #3). To build with upstream patches only, supply `2112 2163 2174 2198 2209 2221` as `prs`.
+
 Fork patches are preferred from `patches/<tag>/fork/<number>.patch`; if absent, the workflow downloads that fork PR's diff. Every patch is checked and applied in list order, with immediate failure on invalid entries, API failures, duplicate/already-applied patches, or failed checks. Upstream PRs retain the merge-commit ancestor skip behavior.
+
+For `v0.4.6`, `patches/v0.4.6/fork/{1,3,4}.patch` pins the fork changes to commits `b0ca6f4b884d1bc887ff3f1194df235b0095378d`, `2c1abb453354612a10ca9fd3e5fc330ea584abe8`, and `92a3d0edef94579dd4040db4431a7854928c38eb`, respectively. Each patch records its source and base commit. #1 relocates its deployment documentation addition after the existing release backports; #3 and #4 use unchanged commit diffs. Other release tags require separate compatibility checks.
 
 ## 1. Check Your Server Architecture
 
