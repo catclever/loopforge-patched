@@ -19,10 +19,10 @@ Build repository for compiling patched **official release** images of [`Tencent/
 The `prs` input defaults to the following ordered, space-separated list. Plain numbers refer to upstream `Tencent/LoopForge`; fork PRs use `fork#<number>` and are queried only from `catclever/LoopForge`:
 
 ```text
-2112 2163 2174 2198 2209 2221 fork#1 fork#3 fork#4 2322 fork#7
+2112 2163 2174 2198 2209 2221 fork#1 fork#3 fork#4 2322 fork#7 fork#6
 ```
 
-The fork additions stay contiguous because they depend on each other: `fork#1` (external checkpoint/artifact storage), `fork#3` (migration, validation and SQL payload retirement; depends on #1), then `fork#4` (manual checkpoint/artifact reclamation; depends on #3). `fork#7` (workspace artifact editing with history and restore) depends on #1 and requires the history reclaim guard in #4. New patches are appended in order of addition unless dependencies require otherwise. To build with upstream patches only, supply `2112 2163 2174 2198 2209 2221 2322` as `prs`.
+The fork additions stay contiguous because they depend on each other: `fork#1` (external checkpoint/artifact storage), `fork#3` (migration, validation and SQL payload retirement; depends on #1), then `fork#4` (manual checkpoint/artifact reclamation; depends on #3). `fork#7` (workspace artifact editing with history and restore) depends on #1 and requires the history reclaim guard in #4. `fork#6` (shared child owner workspace restore) is based directly on v0.4.6 and is appended independently after #7. New patches are appended in order of addition unless dependencies require otherwise. To build with upstream patches only, supply `2112 2163 2174 2198 2209 2221 2322` as `prs`.
 
 Fork patches are preferred from `patches/<tag>/fork/<number>.patch`; if absent, the workflow downloads that fork PR's diff. Every patch is checked and applied in list order, with immediate failure on invalid entries, API failures, duplicate/already-applied patches, or failed checks. Upstream PRs retain the merge-commit ancestor skip behavior.
 
@@ -32,6 +32,7 @@ For `v0.4.6`, the pinned sources are:
 - `fork/3.patch`: `2c1abb453354612a10ca9fd3e5fc330ea584abe8`, based on `b0ca6f4b884d1bc887ff3f1194df235b0095378d`; unchanged commit diff.
 - `fork/4.patch`: original reclaim source `92a3d0edef94579dd4040db4431a7854928c38eb`, based on `2c1abb453354612a10ca9fd3e5fc330ea584abe8`, plus the guard diff `a8f61c155ecb507f310cb6e5464abd87393411be..6871a876d4dbc69bc6100649c9976bc8bc711594`. This protects historical legacy blobs and external objects, including retries and deployments without a history table; its production code is unchanged and test fixtures accommodate #7 AutoMigrate and explicitly test a missing history table. It does not import the whole rebased PR.
 - `fork/7.patch`: full PR diff `1d244208afdf579796a27c664bcb3d1a0e5a0026..72b6e118a229927407857cdf12ed7fbaa166f418`, with only `allModels` context adapted to preserve the migration/reclaim model registrations.
+- `fork/6.patch`: source `207bd0f07394cd092b7fe02d06554a392a27e35d`, based on v0.4.6 `86bcbcd7cc033f259ff92d69694b8f1561e48445`; unchanged diff, no dependency on the fork storage chain.
 
 Each patch records its sources and adaptations. Other release tags require separate compatibility checks.
 
