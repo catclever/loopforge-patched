@@ -1,0 +1,633 @@
+Source: https://github.com/Tencent/LoopForge/pull/2346
+Base-commit: a2adde794f168bf34d628e85b0cd14b7cd34185c
+Source-commit: 7d9de1df9c8e597da1a87e7aa44bc10a5d710948
+Parent-commit: a2adde794f168bf34d628e85b0cd14b7cd34185c
+Backport: commit-level diff only; excludes unrelated upstream main changes.
+
+diff --git a/internal/gitwork/diagnostic.go b/internal/gitwork/diagnostic.go
+new file mode 100644
+index 0000000000..00c49f267e
+--- /dev/null
++++ b/internal/gitwork/diagnostic.go
+@@ -0,0 +1,189 @@
++package gitwork
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/url"
++	"os"
++	"os/exec"
++	"strings"
++	"sync"
++	"syscall"
++	"time"
++)
++
++const (
++	gitDiagnosticFile = ".agentflow/git-network-diagnostics.jsonl"
++	gitDiagnosticMax  = 64 << 10
++	gitDiagnosticTail = 4096
++)
++
++var gitDiagnosticMu sync.Mutex
++
++type GitNetworkDiagnostic struct {
++	RemoteHost      string    `json:"remoteHost,omitempty"`
++	Command         string    `json:"command"`
++	StartedAt       time.Time `json:"startedAt"`
++	FinishedAt      time.Time `json:"finishedAt"`
++	TimeoutSeconds  int       `json:"timeoutSeconds"`
++	OuterDeadline   bool      `json:"outerDeadline"`
++	ExitCode        *int      `json:"exitCode,omitempty"`
++	Signal          string    `json:"signal,omitempty"`
++	OutputTail      string    `json:"outputTail,omitempty"`
++	OutputTruncated bool      `json:"outputTruncated,omitempty"`
++	Attempt         int       `json:"attempt,omitempty"`
++	Classification  string    `json:"classification,omitempty"`
++}
++
++func diagnosticTail(s string) (string, bool) {
++	s = strings.TrimSpace(s)
++	lines := strings.Split(s, "\n")
++	for i, line := range lines {
++		lower := strings.ToLower(line)
++		for _, key := range []string{"authorization", "cookie", "password", "token", "secret"} {
++			if idx := strings.Index(lower, key); idx >= 0 {
++				sep := strings.IndexAny(line[idx+len(key):], ":=")
++				if sep >= 0 {
++					sep += idx + len(key)
++					lines[i] = line[:idx+len(key)] + line[sep:sep+1] + " ***"
++					break
++				}
++				if key == "authorization" || key == "cookie" {
++					lines[i] = line[:idx+len(key)] + " ***"
++					break
++				}
++			}
++		}
++	}
++	s = strings.Join(lines, "\n")
++	if len(s) <= gitDiagnosticTail {
++		return s, false
++	}
++	return "[truncated]\n" + s[len(s)-gitDiagnosticTail:], true
++}
++
++func diagnosticHost(ctx context.Context, args []string) string {
++	for _, arg := range append([]string{WorkspaceRemote(ctx, args)}, args...) {
++		if u, err := url.Parse(arg); err == nil && u.Hostname() != "" {
++			return strings.ToLower(u.Hostname())
++		}
++		if remote, err := ParseSSHRemote(arg); err == nil {
++			return strings.ToLower(remote.Host)
++		}
++	}
++	return "unknown"
++}
++
++func recordGitDiagnostic(workspace string, args []string, ctx context.Context, started time.Time, output string, runErr error) {
++	if !isGitPushArgs(args) {
++		return
++	}
++	tail, truncated := diagnosticTail(redactContextGitSecrets(ctx, Redact(output, TokenFrom(ctx))))
++	d := GitNetworkDiagnostic{RemoteHost: diagnosticHost(ctx, args), Command: "push", StartedAt: started, FinishedAt: time.Now().UTC(), TimeoutSeconds: int(gitNetworkTimeout() / time.Second), OutputTail: tail, OutputTruncated: truncated, Attempt: gitAttempt(ctx), Classification: gitErrorClassification(ctx, runErr)}
++	if deadline, ok := ctx.Value(gitOuterDeadlineKey{}).(time.Time); ok && !deadline.IsZero() {
++		d.OuterDeadline = !deadline.After(time.Now())
++	}
++	var exitErr *exec.ExitError
++	if errors.As(runErr, &exitErr) {
++		code := exitErr.ExitCode()
++		d.ExitCode = &code
++		if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
++			d.Signal = status.Signal().String()
++		}
++	}
++	b, _ := json.Marshal(d)
++	// Diagnostics are best effort. Never follow workspace-controlled links or
++	// overwrite existing inodes (including hard links) outside this workspace.
++	gitDiagnosticMu.Lock()
++	defer gitDiagnosticMu.Unlock()
++	root, err := os.OpenRoot(workspace)
++	if err != nil {
++		return
++	}
++	defer root.Close()
++	if err := root.Mkdir(".agentflow", 0o700); err != nil && !errors.Is(err, os.ErrExist) {
++		return
++	}
++	info, err := root.Lstat(".agentflow")
++	if err != nil || !info.IsDir() {
++		return
++	}
++	dir, err := root.OpenRoot(".agentflow")
++	if err != nil {
++		return
++	}
++	defer dir.Close()
++	const name = "git-network-diagnostics.jsonl"
++	var old []byte
++	if info, err := dir.Lstat(name); err == nil {
++		if !info.Mode().IsRegular() {
++			return
++		}
++		if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Nlink != 1 {
++			return
++		}
++		f, err := dir.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
++		if err != nil {
++			return
++		}
++		info, err = f.Stat()
++		if err != nil || !info.Mode().IsRegular() {
++			f.Close()
++			return
++		}
++		if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Nlink != 1 {
++			f.Close()
++			return
++		}
++		// Bound reads even if the workspace supplies an oversized file.
++		if info.Size() <= gitDiagnosticMax {
++			old, _ = io.ReadAll(io.LimitReader(f, gitDiagnosticMax))
++		}
++		f.Close()
++	}
++	data := append(old, append(b, '\n')...)
++	if len(data) > gitDiagnosticMax {
++		data = data[len(data)-gitDiagnosticMax:]
++		if newline := bytes.IndexByte(data, '\n'); newline >= 0 {
++			data = data[newline+1:]
++		}
++	}
++	// O_EXCL and rename avoid truncating an attacker-controlled inode.
++	for i := 0; i < 10; i++ {
++		temp := fmt.Sprintf(".git-network-diagnostics-%d-%d", time.Now().UnixNano(), i)
++		f, err := dir.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
++		if err != nil {
++			continue
++		}
++		_, writeErr := f.Write(data)
++		closeErr := f.Close()
++		if writeErr == nil && closeErr == nil {
++			_ = dir.Rename(temp, name)
++		}
++		_ = dir.Remove(temp)
++		return
++	}
++}
++
++func gitErrorClassification(ctx context.Context, err error) string {
++	if err == nil {
++		return "success"
++	}
++	if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
++		return "canceled"
++	}
++	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
++		return "timeout"
++	}
++	if errors.Is(err, context.Canceled) {
++		return "canceled"
++	}
++	if isGitNetworkError(err) {
++		return "network"
++	}
++	return "other"
++}
+diff --git a/internal/gitwork/git.go b/internal/gitwork/git.go
+index 5cc0b4b38d..cde10873e6 100644
+--- a/internal/gitwork/git.go
++++ b/internal/gitwork/git.go
+@@ -2,20 +2,84 @@ package gitwork
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"os"
+ 	"os/exec"
+ 	"path/filepath"
++	"strconv"
+ 	"strings"
++	"time"
+ 
+ 	"agentflow/internal/procwatch"
+ )
+ 
++const (
++	GitNetworkTimeoutEnv     = "AGENTFLOW_GIT_NETWORK_TIMEOUT"
++	GitLowSpeedLimitEnv      = "AGENTFLOW_GIT_LOW_SPEED_LIMIT"
++	GitLowSpeedTimeEnv       = "AGENTFLOW_GIT_LOW_SPEED_TIME"
++	defaultGitNetworkTimeout = 60 * time.Second
++	defaultGitLowSpeedLimit  = 1024
++)
++
++func gitNetworkTimeout() time.Duration {
++	if d := procwatch.DurationEnv(GitNetworkTimeoutEnv, defaultGitNetworkTimeout); d > 0 {
++		return d
++	}
++	return defaultGitNetworkTimeout
++}
++
++func withGitNetworkTimeout(ctx context.Context, args []string) (context.Context, context.CancelFunc) {
++	if isGitPushArgs(args) {
++		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= gitNetworkTimeout() {
++			return ctx, func() {}
++		}
++		return context.WithTimeout(ctx, gitNetworkTimeout())
++	}
++	return ctx, func() {}
++}
++
++func isGitPushArgs(args []string) bool {
++	for i := 0; i < len(args); i++ {
++		switch args[i] {
++		case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env":
++			i++
++		default:
++			if strings.HasPrefix(args[i], "-") {
++				continue
++			}
++			return args[i] == "push"
++		}
++	}
++	return false
++}
++
++func gitLowSpeedLimit() int {
++	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv(GitLowSpeedLimitEnv))); err == nil && v > 0 {
++		return v
++	}
++	return defaultGitLowSpeedLimit
++}
++
++func gitLowSpeedTime() int {
++	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv(GitLowSpeedTimeEnv))); err == nil && v > 0 {
++		return v
++	}
++	return max(1, int(gitNetworkTimeout()/time.Second))
++}
++
+ // Run executes git with the context's host-scoped credential helper or SSH
+ // key. Output is trimmed and redacted; on failure it is part of the error.
+ func Run(ctx context.Context, workspace string, args ...string) (string, error) {
++	outerDeadline, _ := ctx.Deadline()
++	ctx, cancel := withGitNetworkTimeout(ctx, args)
++	ctx = context.WithValue(ctx, gitOuterDeadlineKey{}, outerDeadline)
++	defer cancel()
+ 	if run := workspaceExecutor(ctx); run != nil {
++		started := time.Now().UTC()
+ 		out, err := run(ctx, workspace, WorkspaceCommand{Args: args})
++		err = gitContextError(ctx, err)
++		recordGitDiagnostic(workspace, args, ctx, started, out, err)
+ 		return strings.TrimSpace(out), err
+ 	}
+ 	token := TokenFrom(ctx)
+@@ -30,11 +94,15 @@ func Run(ctx context.Context, workspace string, args ...string) (string, error)
+ 	}
+ 	defer closeHome()
+ 	cmd := command(ctx, workspace, sshEnv, args)
++	cmd.WaitDelay = time.Second
+ 	if home != "" {
+ 		cmd.Env = WithEnvValue(cmd.Env, "HOME", home)
+ 	}
++	started := time.Now().UTC()
+ 	out, err := cmd.CombinedOutput()
+ 	text := redactContextGitSecrets(ctx, Redact(strings.TrimSpace(string(out)), token))
++	err = gitContextError(ctx, err)
++	recordGitDiagnostic(workspace, args, ctx, started, text, err)
+ 	if err != nil {
+ 		if text != "" {
+ 			return text, fmt.Errorf("%w: %s", err, text)
+@@ -44,6 +112,29 @@ func Run(ctx context.Context, workspace string, args ...string) (string, error)
+ 	return text, nil
+ }
+ 
++// PushNetworkArgs applies the same validated HTTP safeguards on host and sandbox.
++func PushNetworkArgs(args []string) []string {
++	if !isGitPushArgs(args) {
++		return args
++	}
++	return append([]string{"-c", fmt.Sprintf("http.lowSpeedLimit=%d", gitLowSpeedLimit()), "-c", fmt.Sprintf("http.lowSpeedTime=%d", gitLowSpeedTime())}, args...)
++}
++
++func gitContextError(ctx context.Context, err error) error {
++	if err != nil && ctx.Err() != nil {
++		return errors.Join(ctx.Err(), err)
++	}
++	return err
++}
++
++type gitOuterDeadlineKey struct{}
++type gitAttemptKey struct{}
++
++func withGitAttempt(ctx context.Context, attempt int) context.Context {
++	return context.WithValue(ctx, gitAttemptKey{}, attempt)
++}
++func gitAttempt(ctx context.Context) int { v, _ := ctx.Value(gitAttemptKey{}).(int); return v }
++
+ // Settings that bound a clone, read on whichever host runs it (the platform or
+ // an execution machine). See docs/deployment.md.
+ const (
+@@ -88,7 +179,8 @@ func command(ctx context.Context, workspace string, sshEnv map[string]string, ar
+ 	credential, endpoint, remote := httpCredentialForCommand(ctx, args)
+ 	authArgs := scopedHTTPAuthArgs(credential)
+ 	commandArgs := append([]string{"-c", "core.fsmonitor="}, authArgs...)
+-	cmd := exec.CommandContext(ctx, "git", append(commandArgs, args...)...)
++
++	cmd := exec.CommandContext(ctx, "git", append(commandArgs, PushNetworkArgs(args)...)...)
+ 	cmd.Dir = dir
+ 	cmd.Env = WithEnvValue(Env(""), "PWD", dir)
+ 	if len(sshEnv) == 0 {
+diff --git a/internal/gitwork/git_timeout_test.go b/internal/gitwork/git_timeout_test.go
+new file mode 100644
+index 0000000000..6661c3b1fc
+--- /dev/null
++++ b/internal/gitwork/git_timeout_test.go
+@@ -0,0 +1,167 @@
++package gitwork
++
++import (
++	"context"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestGitNetworkErrorClassification(t *testing.T) {
++	for _, err := range []error{
++		context.DeadlineExceeded,
++		errors.New("fatal: unable to access: Failed to connect to git.example.org port 443: Connection timed out"),
++		errors.New("ssh_exchange_identification: read: Connection reset by peer"),
++	} {
++		if !isGitNetworkError(err) {
++			t.Errorf("%q was not classified as network error", err)
++		}
++	}
++	for _, err := range []error{errors.New("Authentication failed"), errors.New("non-fast-forward")} {
++		if isGitNetworkError(err) {
++			t.Errorf("%q was incorrectly classified as network error", err)
++		}
++	}
++}
++
++func TestWithGitNetworkTimeoutPreservesShorterDeadline(t *testing.T) {
++	short, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
++	defer cancel()
++	got, stop := withGitNetworkTimeout(short, []string{"push", "origin"})
++	defer stop()
++	deadline, ok := got.Deadline()
++	if !ok || time.Until(deadline) > 100*time.Millisecond {
++		t.Fatal("short caller deadline was not preserved")
++	}
++}
++
++func TestGitDiagnosticIsBoundedAndRedacted(t *testing.T) {
++	dir := t.TempDir()
++	os.Setenv(GitNetworkTimeoutEnv, "1s")
++	defer os.Unsetenv(GitNetworkTimeoutEnv)
++	recordGitDiagnostic(dir, []string{"push", "https://user:secret@git.example.org/team/repo"}, context.Background(), time.Now().Add(-time.Second), "Authorization: Bearer secret\n"+strings.Repeat("x", 9000), errors.New("exit status 7"))
++	b, err := os.ReadFile(filepath.Join(dir, gitDiagnosticFile))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(b) > gitDiagnosticMax || !strings.Contains(string(b), "[truncated]") || strings.Contains(string(b), "secret") {
++		t.Fatalf("unsafe diagnostic: %q", b)
++	}
++	if !strings.Contains(string(b), "git.example.org") {
++		t.Fatalf("missing host: %s", b)
++	}
++}
++
++func TestCanceledIsNotRetryable(t *testing.T) {
++	if isGitNetworkError(context.Canceled) {
++		t.Fatal("user cancellation must not be retried")
++	}
++}
++
++func TestRunPushFakeGitTimesOut(t *testing.T) {
++	dir := t.TempDir()
++	bin := filepath.Join(dir, "git")
++	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho 'connecting' >&2\nsleep 5\n"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	oldPath := os.Getenv("PATH")
++	os.Setenv("PATH", dir+":"+oldPath)
++	defer os.Setenv("PATH", oldPath)
++	os.Setenv(GitNetworkTimeoutEnv, "100ms")
++	defer os.Unsetenv(GitNetworkTimeoutEnv)
++	start := time.Now()
++	out, err := Run(context.Background(), dir, "push", "origin", "HEAD:refs/heads/test")
++	if !errors.Is(err, context.DeadlineExceeded) || !isGitNetworkError(err) || time.Since(start) > 2*time.Second || !strings.Contains(out, "connecting") {
++		t.Fatalf("push timeout output=%q err=%v", out, err)
++	}
++}
++
++func TestWorkspaceExecutorAndCRecordPushDiagnostics(t *testing.T) {
++	dir := t.TempDir()
++	ctx := WithWorkspaceExecutor(context.Background(), func(_ context.Context, _ string, spec WorkspaceCommand) (string, error) {
++		return "token=hidden\nconnection reset", errors.New("connection reset")
++	})
++	if _, err := Run(ctx, dir, "push", "origin"); err == nil {
++		t.Fatal("expected executor error")
++	}
++	if _, err := C(ctx, dir, "push", "origin"); err == nil {
++		t.Fatal("expected C error")
++	}
++	b, err := os.ReadFile(filepath.Join(dir, gitDiagnosticFile))
++	if err != nil || strings.Count(string(b), `"command":"push"`) != 2 {
++		t.Fatalf("executor diagnostics missing: %s (%v)", b, err)
++	}
++	if strings.Contains(string(b), "hidden") {
++		t.Fatal("executor diagnostic leaked token")
++	}
++}
++
++func TestDiagnosticTailRedactsCredentialForms(t *testing.T) {
++	got, _ := diagnosticTail("password=one\ntoken=two\nsecret: three\nAuthorization Bearer four\nCookie: session=five")
++	for _, leaked := range []string{"one", "two", "three", "four", "five"} {
++		if strings.Contains(got, leaked) {
++			t.Fatalf("credential leaked in %q", got)
++		}
++	}
++}
++
++func TestDiagnosticRejectsSymlinkAndPreservesHardlink(t *testing.T) {
++	for _, target := range []string{"directory", "file", "hardlink"} {
++		t.Run(target, func(t *testing.T) {
++			workspace, outside := t.TempDir(), t.TempDir()
++			sentinel := filepath.Join(outside, "sentinel")
++			if err := os.WriteFile(sentinel, []byte("private"), 0o600); err != nil {
++				t.Fatal(err)
++			}
++			var err error
++			if target == "directory" {
++				err = os.Symlink(outside, filepath.Join(workspace, ".agentflow"))
++			} else {
++				if err := os.Mkdir(filepath.Join(workspace, ".agentflow"), 0o700); err != nil {
++					t.Fatal(err)
++				}
++				if target == "file" {
++					err = os.Symlink(sentinel, filepath.Join(workspace, gitDiagnosticFile))
++				} else {
++					err = os.Link(sentinel, filepath.Join(workspace, gitDiagnosticFile))
++				}
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++			recordGitDiagnostic(workspace, []string{"push", "origin"}, context.Background(), time.Now(), "public", nil)
++			got, err := os.ReadFile(sentinel)
++			if err != nil || string(got) != "private" {
++				t.Fatalf("outside file changed: %q, %v", got, err)
++			}
++			if target == "directory" {
++				if _, err := os.Stat(filepath.Join(outside, "git-network-diagnostics.jsonl")); !os.IsNotExist(err) {
++					t.Fatalf("outside write: %v", err)
++				}
++			}
++		})
++	}
++}
++
++func TestPushTimeoutConfigurationAndArguments(t *testing.T) {
++	for _, value := range []string{"0", "-1s", "invalid"} {
++		t.Setenv(GitNetworkTimeoutEnv, value)
++		if gitNetworkTimeout() != defaultGitNetworkTimeout {
++			t.Fatalf("unsafe timeout for %q", value)
++		}
++	}
++	t.Setenv(GitLowSpeedLimitEnv, "0")
++	t.Setenv(GitLowSpeedTimeEnv, "-1")
++	args := PushNetworkArgs([]string{"push", "origin"})
++	if !strings.Contains(strings.Join(args, " "), "http.lowSpeedLimit=1024") {
++		t.Fatal(args)
++	}
++	for _, msg := range []string{"TLS certificate verification failed", "Authentication failed: timeout", "Permission denied (TLS)", "remote rejected: timeout"} {
++		if isGitNetworkError(errors.New(msg)) {
++			t.Fatalf("must not retry %q", msg)
++		}
++	}
++}
+diff --git a/internal/gitwork/ssh.go b/internal/gitwork/ssh.go
+index f0aedd5318..30287b07d6 100644
+--- a/internal/gitwork/ssh.go
++++ b/internal/gitwork/ssh.go
+@@ -223,6 +223,8 @@ func startSSHSession(ctx context.Context, environment map[string]string, binding
+   ClearAllForwardings yes
+   ControlMaster no
+   ConnectTimeout 15
++  ServerAliveInterval 10
++  ServerAliveCountMax 3
+ `)
+ 	dir, err := os.MkdirTemp(opts.Root, "lf-ssh-")
+ 	if err != nil {
+diff --git a/internal/gitwork/workbranch.go b/internal/gitwork/workbranch.go
+index 10a3353d43..cbfff25392 100644
+--- a/internal/gitwork/workbranch.go
++++ b/internal/gitwork/workbranch.go
+@@ -172,7 +172,7 @@ func pushWorkBranch(ctx context.Context, workspace, branch, message string, requ
+ 			case <-time.After(time.Duration(attempt) * 2 * time.Second):
+ 			}
+ 		}
+-		if _, pushErr = C(ctx, workspace, pushArgs...); pushErr == nil {
++		if _, pushErr = C(withGitAttempt(ctx, attempt+1), workspace, pushArgs...); pushErr == nil {
+ 			break
+ 		}
+ 		message := strings.ToLower(pushErr.Error())
+@@ -182,6 +182,9 @@ func pushWorkBranch(ctx context.Context, workspace, branch, message string, requ
+ 			}
+ 			return "", fmt.Errorf("远程工作分支 %s 有本机没有的提交，拒绝覆盖（请检查是否有人手动推送过该分支）: %w", branch, pushErr)
+ 		}
++		if !isGitNetworkError(pushErr) {
++			break
++		}
+ 	}
+ 	if pushErr != nil {
+ 		return "", fmt.Errorf("push work branch %s: %w", branch, pushErr)
+@@ -190,6 +193,30 @@ func pushWorkBranch(ctx context.Context, workspace, branch, message string, requ
+ 	return head, nil
+ }
+ 
++func isGitNetworkError(err error) bool {
++	if errors.Is(err, context.Canceled) {
++		return false
++	}
++	if err == nil {
++		return false
++	}
++	msg := strings.ToLower(err.Error())
++	for _, denied := range []string{"authentication", "permission denied", "access denied", "not authorized", "repository not found", "non-fast-forward", "remote rejected", "stale info", "403", "401", "certificate", "host key verification failed"} {
++		if strings.Contains(msg, denied) {
++			return false
++		}
++	}
++	if errors.Is(err, context.DeadlineExceeded) {
++		return true
++	}
++	for _, s := range []string{"timed out", "timeout", "could not resolve host", "failed to connect", "connection reset", "network is unreachable", "tls connection", "tls handshake timeout", "gnutls_handshake() failed", "temporary failure in name resolution", "ssh_exchange_identification"} {
++		if strings.Contains(msg, s) {
++			return true
++		}
++	}
++	return false
++}
++
+ // HasWork reports whether a checkout differs from its base branch: uncommitted
+ // changes outside the excluded paths, or commits the base does not have. An
+ // unresolvable base counts as work so callers never drop changes they cannot
+diff --git a/internal/runtime/project_credentials_test.go b/internal/runtime/project_credentials_test.go
+index 4fa65d7518..764cfaff9c 100644
+--- a/internal/runtime/project_credentials_test.go
++++ b/internal/runtime/project_credentials_test.go
+@@ -362,3 +362,25 @@ func assertProjectCredentialProcess(t *testing.T, ctx context.Context, sandbox S
+ 		t.Fatalf("an unbound command inherited project credentials: %v", err)
+ 	}
+ }
++
++func TestSandboxGitPushUsesValidatedNetworkSettings(t *testing.T) {
++	workspace := t.TempDir()
++	if err := os.WriteFile(filepath.Join(workspace, "git"), []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("PATH", workspace+string(os.PathListSeparator)+os.Getenv("PATH"))
++	t.Setenv(gitwork.GitNetworkTimeoutEnv, "7s")
++	t.Setenv(gitwork.GitLowSpeedLimitEnv, "0")
++	t.Setenv(gitwork.GitLowSpeedTimeEnv, "invalid")
++	sandbox := &localSandbox{id: "push-network", workspace: workspace}
++	ctx := WithSandboxGit(t.Context(), sandbox, RunCredentials{})
++	out, err := gitwork.Run(ctx, workspace, "push", "origin")
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, expected := range []string{"http.lowSpeedLimit=1024", "http.lowSpeedTime=7"} {
++		if !strings.Contains(out, expected) {
++			t.Fatalf("missing %q in %q", expected, out)
++		}
++	}
++}
+diff --git a/internal/runtime/workspace_git.go b/internal/runtime/workspace_git.go
+index 080d07e5b2..6128465699 100644
+--- a/internal/runtime/workspace_git.go
++++ b/internal/runtime/workspace_git.go
+@@ -42,10 +42,11 @@ func WithSandboxGit(ctx context.Context, sandbox Sandbox, credentials RunCredent
+ 		if docker {
+ 			guestDir = path.Join("/workspace", filepath.ToSlash(rel))
+ 		}
++		gitArgs := gitwork.PushNetworkArgs(git.Args)
+ 		command := CommandSpec{
+ 			WorkingDir: guestDir, Provider: "git", Stdin: git.Stdin, OwnProcessGroup: !docker,
+ 			Argv: append([]string{"git", "-c", "safe.directory=*", "-c", "core.hooksPath=" + os.DevNull,
+-				"-c", "core.fsmonitor=", "-c", "core.pager=cat", "-c", "core.editor=true", "-c", "core.askPass="}, git.Args...),
++				"-c", "core.fsmonitor=", "-c", "core.pager=cat", "-c", "core.editor=true", "-c", "core.askPass="}, gitArgs...),
+ 		}
+ 		execution := unwrapSandbox(sandbox)
+ 		environment := map[string]string{
