@@ -1,0 +1,563 @@
+Source: https://github.com/catclever/LoopForge/pull/7
+Base-commit: 1d244208afdf579796a27c664bcb3d1a0e5a0026
+Source-commit: 72b6e118a229927407857cdf12ed7fbaa166f418
+Backport: full PR diff; adapt allModels context to preserve storageTransferRow and storageReclaimRow from fork PRs 3 and 4.
+Requires: fork/1.patch; history-aware reclaim guard in fork/4.patch.
+
+diff --git a/artifact-edit-implementation-report.md b/artifact-edit-implementation-report.md
+new file mode 100644
+index 000000000..9f23f72c9
+--- /dev/null
++++ b/artifact-edit-implementation-report.md
+@@ -0,0 +1,52 @@
++---
++title: LoopForge 运行产物编辑实现报告
++version: 2
++status: implemented
++produced_by_session: codex
++produced_at: 2026-12-29
++supersedes: /workspace/catclever/artifact-edit-implementation-report.md
++---
++
++## 分支与提交
++
++- worktree：`/workspace/catclever/LoopForge-artifact-edit`
++- 分支：`feat/artifact-edit-workspace`，基于 PR1 `1d244208`
++- 最新提交：`ac78c4e5 fix: avoid artifact route wildcard conflict`
++
++## 数据模型
++
++新增 `run_artifact_history`（迁移 `migrations/062_run_artifact_history.sql`，SQLite 自动迁移同步登记）。字段包括 `id`、`artifact_id`、`run_id`、`sha256`、`size_bytes`、`media_type`、`path`、`content`、`blob_id`、`actor`、`reason`、`source`、`created_at`。历史记录保存旧 inline 内容或旧 PR1 blob 引用；历史只用于审计/恢复，默认 artifact 读取和 `materializeInputs()` 仍只读取 `run_artifacts` 当前行。
++
++## API 契约
++
++- `PUT /api/runs/{runId}/artifact-edit/{artifactId}/content`
++  - JSON：`{ "base_sha256": "必填", "content": "字符串" }`
++  - 成功返回当前 `artifact`、`history_id`、`previous_sha256`、`affected=future_downstream_only`，并返回 gate/approval warning。
++  - base sha 缺失或不匹配返回 409；工作区缺失返回 409；路径穿越或符号链接逃逸返回 400。
++- `GET /api/runs/{runId}/artifact-edit/{artifactId}/versions`
++  - 返回历史摘要列表，含 history id、旧 sha/size/media/path/blob、actor/reason/source/createdAt。
++- `POST /api/runs/{runId}/artifact-edit/{artifactId}/versions/{versionId}/restore`
++  - JSON：`{ "base_sha256": "当前版本 sha，必填" }`；验证版本归属 artifact 后恢复，恢复动作再次产生 `source=restore` 审计记录。
++
++编辑只影响之后新启动的下游节点；已启动、已物化输入或停在 gate 的下游不会自动变更或重跑。现有 gate/approval 数据结构没有 artifact hash 绑定字段，API 明确返回需要重新审批 warning，未静默绕过。
++
++## 实现语义
++
++工作区路径解析使用 `WorkspaceRoot + RepositoryDir + artifact.Path`，并通过真实路径检查拒绝路径穿越和 symlink 逃逸。编辑先准备同目录临时文件，继承原权限并 fsync；事务内锁定 run、CAS 校验 sha、写入历史、创建新 blob（内容大于 1 MiB 或非 UTF-8）并更新当前 artifact，之后原子 rename 临时文件再提交事务。小 UTF-8 内容写 inline；外置编辑生成新的 blob/object 记录，旧 blob 保留不变。工作区不存在或目标文件不可用时不修改数据库。
++
++## 测试证据
++
++实际执行：
++
++- `gofmt -w internal/repo/artifact_edit.go internal/repo/artifact_edit_test.go internal/repo/models.go internal/httpapi/artifact_edit.go`
++- `git diff --check`
++- `PATH=/workspace/catclever/tools/go/bin:$PATH GOTMPDIR=/workspace/catclever/.gotmp go test ./internal/repo -run 'TestArtifactEdit' -count=1`：通过（包含工作区写入、历史、冲突、穿越、symlink、大内容新 blob/旧 blob 保留）。
++- `bash scripts/build-chatbot.sh`：Vite build 成功生成临时 `web/native-chat`，但 chatbot Vitest 有 1 个既有失败（message-queue-hook）。随后 `go test ./internal/httpapi -run 'TestRunArtifact|TestRunsRemainingPureAndHTTPBranches' -count=1 -timeout=5m`：通过；完整 `go test ./internal/httpapi -count=1 -timeout=5m`：超时 300s，输出包含大量既有后台 goroutine。
++- `go test ./internal/engine -run 'Test.*Artifact|TestMaterialize' -count=1 -timeout=2m`：失败/超时，环境缺少 `bwrap`，并有 clone progress 测试超时；具体失败见命令输出。
++
++## 未验证项与残余风险
++
++- embed 前置已按仓库标准生成并在测试后删除；httpapi 相关测试已通过，完整包受既有长生命周期后台 goroutine 影响超时。engine 受环境缺少 `bwrap` 影响，相关测试无法在当前执行机完整通过。
++- gate/approval 没有 artifact hash 绑定，当前以明确 warning 要求重新审批；未自动失效旧审批。
++- PR1 storage object 的 GC 引用计数/保留策略尚未扩展到 artifact history；旧对象保留，但后续 GC 必须把 `run_artifact_history.blob_id` 纳入引用扫描。
++- 恢复外置历史版本依赖旧 blob 仍可读；若 GC 先错误回收会失败，因此 GC 改造是部署前置。
+diff --git a/internal/httpapi/artifact_edit.go b/internal/httpapi/artifact_edit.go
+new file mode 100644
+index 000000000..2ce1ee37c
+--- /dev/null
++++ b/internal/httpapi/artifact_edit.go
+@@ -0,0 +1,57 @@
++package httpapi
++
++import (
++	"agentflow/internal/repo"
++	"errors"
++	"github.com/gin-gonic/gin"
++	"net/http"
++	"strings"
++)
++
++type artifactEditRequest struct {
++	BaseSHA256 string `json:"base_sha256"`
++	Content    string `json:"content"`
++}
++
++func (h *runsHandlers) artifactEdit(c *gin.Context) {
++	runID := c.Param("id")
++	aid := c.Param("artifactId")
++	var req artifactEditRequest
++	if c.ShouldBindJSON(&req) != nil {
++		c.JSON(400, gin.H{"error": "invalid JSON"})
++		return
++	}
++	art, v, err := h.repo.EditArtifact(c.Request.Context(), runID, aid, strings.TrimSpace(req.BaseSHA256), req.Content)
++	if err != nil {
++		code := 409
++		if errors.Is(err, repo.ErrArtifactWorkspaceUnavailable) {
++			code = 409
++		}
++		if errors.Is(err, repo.ErrArtifactPathUnsafe) {
++			code = 400
++		}
++		c.JSON(code, gin.H{"error": err.Error(), "code": "artifact_edit_failed"})
++		return
++	}
++	c.JSON(200, gin.H{"artifact": art, "history_id": v.ID, "previous_sha256": v.SHA256, "affected": "future_downstream_only", "warning": "现有 gate/approval 未绑定 artifact hash；编辑后需重新审批", "message": "仅影响之后新启动的下游节点；已物化输入和 gate 不会自动变更"})
++}
++func (h *runsHandlers) artifactVersions(c *gin.Context) {
++	v, err := h.repo.ArtifactVersions(c.Request.Context(), c.Param("id"), c.Param("artifactId"))
++	if err != nil {
++		c.JSON(500, gin.H{"error": err.Error()})
++		return
++	}
++	c.JSON(http.StatusOK, v)
++}
++func (h *runsHandlers) artifactRestore(c *gin.Context) {
++	var req struct {
++		BaseSHA256 string `json:"base_sha256"`
++	}
++	_ = c.ShouldBindJSON(&req)
++	a, v, err := h.repo.RestoreArtifactVersion(c.Request.Context(), c.Param("id"), c.Param("artifactId"), c.Param("versionId"), req.BaseSHA256)
++	if err != nil {
++		c.JSON(409, gin.H{"error": err.Error()})
++		return
++	}
++	c.JSON(200, gin.H{"artifact": a, "history_id": v.ID, "affected": "future_downstream_only", "warning": "现有 gate/approval 未绑定 artifact hash；恢复后需重新审批"})
++}
+diff --git a/internal/httpapi/server.go b/internal/httpapi/server.go
+index d98e70503..c37b77f50 100644
+--- a/internal/httpapi/server.go
++++ b/internal/httpapi/server.go
+@@ -648,6 +648,9 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
+ 	g.GET("/api/runs/:id/workspace/search", api.runs.runWorkspace)
+ 	g.POST("/api/runs/:id/signals", api.runs.run)
+ 	g.GET("/api/runs/:id/artifacts/:name", api.runs.run)
++	g.PUT("/api/runs/:id/artifact-edit/:artifactId/content", api.runs.artifactEdit)
++	g.GET("/api/runs/:id/artifact-edit/:artifactId/versions", api.runs.artifactVersions)
++	g.POST("/api/runs/:id/artifact-edit/:artifactId/versions/:versionId/restore", api.runs.artifactRestore)
+ 	g.POST("/api/runs/:id/approve", api.runs.run)
+ 	g.POST("/api/runs/:id/reject", api.runs.run)
+ 	g.POST("/api/runs/:id/retry", api.runs.run)
+diff --git a/internal/repo/artifact_edit.go b/internal/repo/artifact_edit.go
+new file mode 100644
+index 000000000..cbd5d7642
+--- /dev/null
++++ b/internal/repo/artifact_edit.go
+@@ -0,0 +1,231 @@
++package repo
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"errors"
++	"io"
++	"mime"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++	"unicode/utf8"
++
++	"agentflow/internal/domain"
++	"github.com/google/uuid"
++	"gorm.io/gorm"
++)
++
++const artifactInlineLimit = 1 << 20
++
++var (
++	ErrArtifactEditConflict         = errors.New("artifact edit conflict")
++	ErrArtifactWorkspaceUnavailable = errors.New("artifact workspace unavailable")
++	ErrArtifactPathUnsafe           = errors.New("artifact path is outside workspace")
++)
++
++type ArtifactVersion struct {
++	ID, SHA256, MediaType, Path, BlobID, Source, Actor, Reason string
++	Size                                                       int64
++	CreatedAt                                                  time.Time
++}
++type ArtifactEditOptions struct{ Actor, Reason, Source string }
++
++func safeArtifactPath(root, repositoryDir, rel string) (string, error) {
++	if strings.TrimSpace(root) == "" {
++		return "", ErrArtifactWorkspaceUnavailable
++	}
++	joined := filepath.Join(repositoryDir, rel)
++	clean := filepath.Clean(joined)
++	if clean == "." || filepath.IsAbs(rel) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
++		return "", ErrArtifactPathUnsafe
++	}
++	root, err := filepath.Abs(root)
++	if err != nil {
++		return "", err
++	}
++	if _, err = os.Stat(root); err != nil {
++		return "", ErrArtifactWorkspaceUnavailable
++	}
++	target := filepath.Join(root, clean)
++	realRoot, err := filepath.EvalSymlinks(root)
++	if err != nil {
++		return "", ErrArtifactWorkspaceUnavailable
++	}
++	realParent, err := filepath.EvalSymlinks(filepath.Dir(target))
++	if err != nil {
++		return "", ErrArtifactWorkspaceUnavailable
++	}
++	realTarget := filepath.Join(realParent, filepath.Base(target))
++	relRoot, err := filepath.Rel(realRoot, realTarget)
++	if err != nil || relRoot == ".." || strings.HasPrefix(relRoot, ".."+string(os.PathSeparator)) {
++		return "", ErrArtifactPathUnsafe
++	}
++	return target, nil
++}
++
++func (r *RunsRepo) EditArtifact(ctx context.Context, runID, artifactID, base, content string) (domain.Artifact, ArtifactVersion, error) {
++	return r.EditArtifactWithOptions(ctx, runID, artifactID, base, content, ArtifactEditOptions{Source: "manual_edit"})
++}
++
++func (r *RunsRepo) EditArtifactWithOptions(ctx context.Context, runID, artifactID, base, content string, opts ArtifactEditOptions) (domain.Artifact, ArtifactVersion, error) {
++	if strings.TrimSpace(base) == "" {
++		return domain.Artifact{}, ArtifactVersion{}, ErrArtifactEditConflict
++	}
++	var row runArtifactRow
++	if err := r.DB.WithContext(ctx).Where("run_id=? AND id=?", runID, artifactID).Take(&row).Error; err != nil {
++		return domain.Artifact{}, ArtifactVersion{}, err
++	}
++	run, ok := r.Run(runID)
++	if !ok {
++		return domain.Artifact{}, ArtifactVersion{}, ErrArtifactWorkspaceUnavailable
++	}
++	target, err := safeArtifactPath(run.WorkspaceRoot, row.RepositoryDir, row.Path)
++	if err != nil {
++		return domain.Artifact{}, ArtifactVersion{}, err
++	}
++	old, err := os.ReadFile(target)
++	if err != nil {
++		return domain.Artifact{}, ArtifactVersion{}, ErrArtifactWorkspaceUnavailable
++	}
++	st, err := os.Stat(target)
++	if err != nil || !st.Mode().IsRegular() {
++		return domain.Artifact{}, ArtifactVersion{}, ErrArtifactWorkspaceUnavailable
++	}
++	h := sha256.Sum256([]byte(content))
++	digest := hex.EncodeToString(h[:])
++	mediaType := mime.TypeByExtension(filepath.Ext(row.Path))
++	if mediaType == "" {
++		mediaType = http.DetectContentType([]byte(content))
++	}
++	tmp, err := os.CreateTemp(filepath.Dir(target), ".artifact-edit-")
++	if err != nil {
++		return domain.Artifact{}, ArtifactVersion{}, err
++	}
++	tmpName := tmp.Name()
++	defer os.Remove(tmpName)
++	if err = tmp.Chmod(st.Mode()); err == nil {
++		_, err = tmp.WriteString(content)
++	}
++	if err == nil {
++		err = tmp.Sync()
++	}
++	if closeErr := tmp.Close(); err == nil {
++		err = closeErr
++	}
++	if err != nil {
++		return domain.Artifact{}, ArtifactVersion{}, err
++	}
++	if opts.Source == "" {
++		opts.Source = "manual_edit"
++	}
++	now := time.Now().UTC()
++	versionID := uuid.NewString()
++	hist := runArtifactVersionRow{ID: versionID, ArtifactID: artifactID, RunID: runID, SHA256: row.SHA256, SizeBytes: int64(len(old)), MediaType: row.MediaType, Path: row.Path, Content: row.Content, BlobID: row.BlobID, Actor: opts.Actor, Reason: opts.Reason, Source: opts.Source, Created: &now}
++	var newBlobID string
++	err = r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++		if _, e := r.takeRunForUpdate(tx, runID); e != nil {
++			return e
++		}
++		var current runArtifactRow
++		if e := tx.Where("run_id=? AND id=?", runID, artifactID).Take(&current).Error; e != nil {
++			return e
++		}
++		if !strings.EqualFold(current.SHA256, base) {
++			return ErrArtifactEditConflict
++		}
++		if e := tx.Create(&hist).Error; e != nil {
++			return e
++		}
++		values := map[string]any{"sha256": digest, "size_bytes": int64(len(content)), "media_type": mediaType}
++		if len(content) <= artifactInlineLimit && utf8.ValidString(content) {
++			values["content"] = content
++			values["blob_id"] = ""
++		} else {
++			newBlobID = "artifact-edit-" + uuid.NewString()
++			local := *r
++			local.deps = &deps{DB: tx}
++			if _, e := local.saveArtifactBlob(tx, runID, newBlobID, strings.NewReader(content)); e != nil {
++				return e
++			}
++			values["content"] = ""
++			values["blob_id"] = newBlobID
++		}
++		if e := tx.Model(&runArtifactRow{}).Where("run_id=? AND id=? AND sha256=?", runID, artifactID, base).Updates(values).Error; e != nil {
++			return e
++		}
++		return os.Rename(tmpName, target)
++	})
++	if err != nil {
++		_ = restoreArtifactFile(target, old, st.Mode())
++		return domain.Artifact{}, ArtifactVersion{}, err
++	}
++	row.Content = content
++	row.SHA256 = digest
++	row.SizeBytes = int64(len(content))
++	row.MediaType = mediaType
++	row.BlobID = newBlobID
++	return artifactFromRow(row, true), toArtifactVersion(hist), nil
++}
++
++func restoreArtifactFile(target string, content []byte, mode os.FileMode) error {
++	tmp, err := os.CreateTemp(filepath.Dir(target), ".artifact-restore-")
++	if err != nil {
++		return err
++	}
++	name := tmp.Name()
++	defer os.Remove(name)
++	if err = tmp.Chmod(mode); err == nil {
++		_, err = tmp.Write(content)
++	}
++	if err == nil {
++		err = tmp.Sync()
++	}
++	if closeErr := tmp.Close(); err == nil {
++		err = closeErr
++	}
++	if err != nil {
++		return err
++	}
++	return os.Rename(name, target)
++}
++
++func toArtifactVersion(v runArtifactVersionRow) ArtifactVersion {
++	var t time.Time
++	if v.Created != nil {
++		t = *v.Created
++	}
++	return ArtifactVersion{ID: v.ID, SHA256: v.SHA256, Size: v.SizeBytes, MediaType: v.MediaType, Path: v.Path, BlobID: v.BlobID, Actor: v.Actor, Reason: v.Reason, Source: v.Source, CreatedAt: t}
++}
++func (r *RunsRepo) ArtifactVersions(ctx context.Context, runID, artifactID string) ([]ArtifactVersion, error) {
++	var rows []runArtifactVersionRow
++	err := r.DB.WithContext(ctx).Where("run_id=? AND artifact_id=?", runID, artifactID).Order("created_at desc").Find(&rows).Error
++	out := make([]ArtifactVersion, len(rows))
++	for i := range rows {
++		out[i] = toArtifactVersion(rows[i])
++	}
++	return out, err
++}
++func (r *RunsRepo) RestoreArtifactVersion(ctx context.Context, runID, artifactID, versionID, base string) (domain.Artifact, ArtifactVersion, error) {
++	var v runArtifactVersionRow
++	if err := r.DB.WithContext(ctx).Where("run_id=? AND artifact_id=? AND id=?", runID, artifactID, versionID).Take(&v).Error; err != nil {
++		return domain.Artifact{}, ArtifactVersion{}, err
++	}
++	content := v.Content
++	if content == "" && v.BlobID != "" {
++		_, body, err := r.OpenArtifactBlob(ctx, runID, v.BlobID)
++		if err != nil {
++			return domain.Artifact{}, ArtifactVersion{}, err
++		}
++		defer body.Close()
++		b, err := io.ReadAll(body)
++		if err != nil {
++			return domain.Artifact{}, ArtifactVersion{}, err
++		}
++		content = string(b)
++	}
++	return r.EditArtifactWithOptions(ctx, runID, artifactID, base, content, ArtifactEditOptions{Source: "restore", Reason: "restore historical version " + versionID})
++}
+diff --git a/internal/repo/artifact_edit_test.go b/internal/repo/artifact_edit_test.go
+new file mode 100644
+index 000000000..0c428f213
+--- /dev/null
++++ b/internal/repo/artifact_edit_test.go
+@@ -0,0 +1,117 @@
++package repo
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"errors"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"agentflow/internal/domain"
++)
++
++func TestArtifactEditUpdatesWorkspaceHistoryAndRejectsUnsafePaths(t *testing.T) {
++	store, err := OpenTest()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer store.Close()
++	workspace := t.TempDir()
++	path := filepath.Join(workspace, "report.txt")
++	if err := os.WriteFile(path, []byte("before"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	runID, artifactID := "artifact-edit-run", "artifact-edit-artifact"
++	if err := store.PutRun(domain.Run{ID: runID, Status: "succeeded", WorkspaceRoot: workspace, Nodes: map[string]*domain.NodeRun{}}); err != nil {
++		t.Fatal(err)
++	}
++	oldSum := sha256.Sum256([]byte("before"))
++	if err := store.DB.Create(&runArtifactRow{ID: artifactID, RunID: runID, Path: "report.txt", Name: "report", MediaType: "text/plain", Content: "before", SHA256: hex.EncodeToString(oldSum[:]), SizeBytes: 6}).Error; err != nil {
++		t.Fatal(err)
++	}
++	updated, history, err := store.EditArtifact(context.Background(), runID, artifactID, hex.EncodeToString(oldSum[:]), "after")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if updated.SHA256 == hex.EncodeToString(oldSum[:]) || updated.Size != 5 || updated.MediaType == "" {
++		t.Fatalf("updated artifact = %+v", updated)
++	}
++	body, err := os.ReadFile(path)
++	if err != nil || string(body) != "after" {
++		t.Fatalf("workspace body=%q err=%v", body, err)
++	}
++	if history.Source != "manual_edit" {
++		t.Fatalf("history source=%q", history.Source)
++	}
++	var count int64
++	if err := store.DB.Table("run_artifact_history").Where("artifact_id = ?", artifactID).Count(&count).Error; err != nil {
++		t.Fatal(err)
++	}
++	if count != 1 {
++		t.Fatalf("history count=%d", count)
++	}
++	if _, _, err := store.EditArtifact(context.Background(), runID, artifactID, "wrong", "clobber"); !errors.Is(err, ErrArtifactEditConflict) {
++		t.Fatalf("conflict error=%v", err)
++	}
++	if _, err := safeArtifactPath(workspace, "", "../escape"); !errors.Is(err, ErrArtifactPathUnsafe) {
++		t.Fatalf("traversal error=%v", err)
++	}
++	outside := t.TempDir()
++	if err := os.Symlink(outside, filepath.Join(workspace, "link")); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := safeArtifactPath(workspace, "", "link/file"); !errors.Is(err, ErrArtifactPathUnsafe) {
++		t.Fatalf("symlink error=%v", err)
++	}
++}
++
++func TestArtifactEditLargeContentCreatesNewBlob(t *testing.T) {
++	store, err := OpenTest()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer store.Close()
++	workspace := t.TempDir()
++	path := filepath.Join(workspace, "large.bin")
++	old := []byte("old external")
++	if err := os.WriteFile(path, old, 0600); err != nil {
++		t.Fatal(err)
++	}
++	runID, artifactID := "artifact-large-run", "artifact-large"
++	if err := store.PutRun(domain.Run{ID: runID, Status: "succeeded", WorkspaceRoot: workspace, Nodes: map[string]*domain.NodeRun{}}); err != nil {
++		t.Fatal(err)
++	}
++	oldBlob, err := store.SaveArtifactBlob(context.Background(), runID, "old-blob", bytes.NewReader(old))
++	if err != nil {
++		t.Fatal(err)
++	}
++	sum := sha256.Sum256(old)
++	if err := store.DB.Create(&runArtifactRow{ID: artifactID, RunID: runID, Path: "large.bin", Name: "large", Content: "", BlobID: oldBlob.ID, SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(old))}).Error; err != nil {
++		t.Fatal(err)
++	}
++	content := strings.Repeat("x", artifactInlineLimit+1)
++	updated, _, err := store.EditArtifact(context.Background(), runID, artifactID, hex.EncodeToString(sum[:]), content)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if updated.BlobID == "" || updated.BlobID == oldBlob.ID {
++		t.Fatalf("blob id=%q", updated.BlobID)
++	}
++	if _, err := store.ArtifactBlob(context.Background(), runID, oldBlob.ID); err != nil {
++		t.Fatalf("old blob missing: %v", err)
++	}
++	_, body, err := store.OpenArtifactBlob(context.Background(), runID, updated.BlobID)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer body.Close()
++	got, err := io.ReadAll(body)
++	if err != nil || len(got) != len(content) {
++		t.Fatalf("new blob len=%d err=%v", len(got), err)
++	}
++}
+diff --git a/internal/repo/models.go b/internal/repo/models.go
+index 9b40a2f59..4a1112e35 100644
+--- a/internal/repo/models.go
++++ b/internal/repo/models.go
+@@ -440,6 +440,24 @@ type runArtifactRow struct {
+ 	Created       *time.Time `gorm:"column:created_at"`
+ }
+ 
++type runArtifactVersionRow struct {
++	ID         string     `gorm:"column:id;primaryKey;size:64"`
++	ArtifactID string     `gorm:"column:artifact_id;index;size:64"`
++	RunID      string     `gorm:"column:run_id;index;size:64"`
++	SHA256     string     `gorm:"column:sha256;size:64"`
++	SizeBytes  int64      `gorm:"column:size_bytes"`
++	MediaType  string     `gorm:"column:media_type;size:128"`
++	Path       string     `gorm:"column:path;size:512"`
++	Content    string     `gorm:"column:content;type:longtext"`
++	BlobID     string     `gorm:"column:blob_id;size:64"`
++	Actor      string     `gorm:"column:actor;size:128"`
++	Reason     string     `gorm:"column:reason;type:text"`
++	Source     string     `gorm:"column:source;size:32"`
++	Created    *time.Time `gorm:"column:created_at"`
++}
++
++func (runArtifactVersionRow) TableName() string { return "run_artifact_history" }
++
+ func (runArtifactRow) TableName() string { return "run_artifacts" }
+ 
+ type runEvalRow struct {
+@@ -901,7 +919,7 @@ func allModels() []any {
+ 		sandboxRow{},
+ 		workflowRow{}, syncConfigRow{}, scheduleJobRow{}, scheduleJobExecutionRow{}, scheduleJobExecutionStatRow{}, sharedScheduleVersionRow{},
+ 		issueRow{}, issueCommentRow{}, issueImageRow{}, issueAttachmentRow{}, taskRow{},
+-		runAdmissionLockRow{}, runRow{}, runNodeRow{}, runEventRow{}, runTelemetryRow{}, runLogRow{}, runArtifactRow{}, runArtifactBlobRow{}, runArtifactBlobChunk{}, runEvalRow{}, runIssueAssetRow{},
++		runAdmissionLockRow{}, runRow{}, runNodeRow{}, runEventRow{}, runTelemetryRow{}, runLogRow{}, runArtifactRow{}, runArtifactVersionRow{}, runArtifactBlobRow{}, runArtifactBlobChunk{}, runEvalRow{}, runIssueAssetRow{},
+ 		runPreviewRow{}, previewSessionRow{}, previewBlobRow{}, WorkspaceCheckpoint{}, workspaceCheckpointChunk{}, storageObjectRow{}, storageJobRow{}, storageStoreRow{}, storageTransferRow{}, storageReclaimRow{},
+ 		mrDeliveryStateRow{}, definitionRevisionRow{},
+ 		runnerRow{}, runnerTaskRow{}, runnerTaskEventRow{}, userRunnerPrefRow{}, userProjectRunnerPrefRow{}, platformRunnerSettingsRow{},
+diff --git a/migrations/062_run_artifact_history.sql b/migrations/062_run_artifact_history.sql
+new file mode 100644
+index 000000000..83339e944
+--- /dev/null
++++ b/migrations/062_run_artifact_history.sql
+@@ -0,0 +1,18 @@
++-- Artifact workspace editing history. Current content remains in run_artifacts;
++-- these immutable rows are audit/recovery snapshots only.
++CREATE TABLE IF NOT EXISTS run_artifact_history (
++  id VARCHAR(64) NOT NULL PRIMARY KEY,
++  artifact_id VARCHAR(64) NOT NULL,
++  run_id VARCHAR(64) NOT NULL,
++  sha256 VARCHAR(64) NOT NULL,
++  size_bytes BIGINT NOT NULL DEFAULT 0,
++  media_type VARCHAR(128),
++  path VARCHAR(512),
++  content LONGTEXT NOT NULL,
++  blob_id VARCHAR(64),
++  actor VARCHAR(128),
++  reason TEXT,
++  source VARCHAR(32),
++  created_at DATETIME(3) NOT NULL,
++  INDEX idx_artifact_versions_artifact (run_id, artifact_id, created_at)
++);

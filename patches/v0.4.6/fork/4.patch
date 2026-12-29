@@ -1,9 +1,12 @@
 Source: https://github.com/catclever/LoopForge/pull/4
 Base-commit: 2c1abb453354612a10ca9fd3e5fc330ea584abe8
-Source-commit: 92a3d0edef94579dd4040db4431a7854928c38eb
+Source-commit: 6871a876d4dbc69bc6100649c9976bc8bc711594
+Original-source-commit: 92a3d0edef94579dd4040db4431a7854928c38eb
+Guard-parent-commit: a8f61c155ecb507f310cb6e5464abd87393411be
+Backport: retain original v0.4.6 reclaim implementation; add history guard commit diff from Guard-parent-commit to Source-commit (not the full rebased PR). Guard production code unchanged; test fixtures tolerate PR7 AutoMigrate and explicitly exercise missing-table behavior.
 
 diff --git a/cmd/agentflow-storage/main.go b/cmd/agentflow-storage/main.go
-index 4c059023..446e5400 100644
+index 4c05902..446e540 100644
 --- a/cmd/agentflow-storage/main.go
 +++ b/cmd/agentflow-storage/main.go
 @@ -21,11 +21,12 @@ func main() {
@@ -66,7 +69,7 @@ index 4c059023..446e5400 100644
  	case "verify":
 diff --git a/docs/storage-reclaim.md b/docs/storage-reclaim.md
 new file mode 100644
-index 00000000..9e554e19
+index 0000000..9e554e1
 --- /dev/null
 +++ b/docs/storage-reclaim.md
 @@ -0,0 +1,41 @@
@@ -112,7 +115,7 @@ index 00000000..9e554e19
 +scratch data. Original SQL-only binaries cannot honor the new tombstone column;
 +all writers/readers must be upgraded before manual reclaim is enabled.
 diff --git a/internal/repo/models.go b/internal/repo/models.go
-index fc96178d..38005360 100644
+index 911500b..24d3aa2 100644
 --- a/internal/repo/models.go
 +++ b/internal/repo/models.go
 @@ -902,7 +902,7 @@ func allModels() []any {
@@ -125,7 +128,7 @@ index fc96178d..38005360 100644
  		runnerRow{}, runnerTaskRow{}, runnerTaskEventRow{}, userRunnerPrefRow{}, userProjectRunnerPrefRow{}, platformRunnerSettingsRow{},
  		assistantSessionRow{}, assistantActivityChunkRow{}, assistantTaskRow{}, assistantGenerationRow{}, assistantSessionReadRow{}, assistantPreferenceRow{}, assistantDiagnosticsRow{},
 diff --git a/internal/repo/run_artifact_blobs.go b/internal/repo/run_artifact_blobs.go
-index 3d69d857..de054964 100644
+index 3d69d85..de05496 100644
 --- a/internal/repo/run_artifact_blobs.go
 +++ b/internal/repo/run_artifact_blobs.go
 @@ -7,6 +7,7 @@ import (
@@ -177,7 +180,7 @@ index 3d69d857..de054964 100644
  		if row.StorageObjectID != "" {
  			return r.openArtifactFile(row)
 diff --git a/internal/repo/storage_migration.go b/internal/repo/storage_migration.go
-index 03c03266..b04513ae 100644
+index 03c0326..b04513a 100644
 --- a/internal/repo/storage_migration.go
 +++ b/internal/repo/storage_migration.go
 @@ -115,7 +115,7 @@ func (r *RunsRepo) StorageInventory(ctx context.Context, run string, limit int)
@@ -221,10 +224,10 @@ index 03c03266..b04513ae 100644
  		}
 diff --git a/internal/repo/storage_reclaim.go b/internal/repo/storage_reclaim.go
 new file mode 100644
-index 00000000..c3eae48c
+index 0000000..a8654d1
 --- /dev/null
 +++ b/internal/repo/storage_reclaim.go
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,256 @@
 +package repo
 +
 +import (
@@ -254,6 +257,52 @@ index 00000000..c3eae48c
 +}
 +
 +func (storageReclaimRow) TableName() string { return "run_storage_reclaims" }
++
++func artifactHistoryTableAvailable(db *gorm.DB) bool {
++	return db.Migrator().HasTable("run_artifact_history")
++}
++
++func artifactBlobHistoryHeld(tx *gorm.DB, runID, blobID string) (bool, error) {
++	if blobID == "" || !artifactHistoryTableAvailable(tx) {
++		return false, nil
++	}
++	var n int64
++	err := tx.Table("run_artifact_history").Where("run_id = ? AND blob_id = ?", runID, blobID).Count(&n).Error
++	return n > 0, err
++}
++
++func artifactObjectHistoryHeld(tx *gorm.DB, runID, objectID string) (bool, error) {
++	if objectID == "" || !artifactHistoryTableAvailable(tx) {
++		return false, nil
++	}
++	var ids []string
++	if err := tx.Model(&runArtifactBlobRow{}).Where("run_id = ? AND storage_object_id = ?", runID, objectID).Pluck("id", &ids).Error; err != nil {
++		return false, err
++	}
++	if len(ids) == 0 {
++		return false, nil
++	}
++	var n int64
++	err := tx.Table("run_artifact_history").Where("run_id = ? AND blob_id IN ?", runID, ids).Count(&n).Error
++	return n > 0, err
++}
++
++func (r *RunsRepo) reclaimArtifactHistoryGuard(tx *gorm.DB, e StorageEntry) error {
++	if e.Kind != "artifact" {
++		return nil
++	}
++	held, err := artifactBlobHistoryHeld(tx, e.RunID, e.ArtifactID)
++	if e.ObjectID != "" {
++		held, err = artifactObjectHistoryHeld(tx, e.RunID, e.ObjectID)
++	}
++	if err != nil {
++		return err
++	}
++	if held {
++		return fmt.Errorf("artifact blob %s is referenced by run_artifact_history: %w", e.ArtifactID, ErrStorageBusy)
++	}
++	return nil
++}
 +
 +// Reclaim planning does not acquire leases or mutate the database. The reviewed
 +// plan can be narrowed to selected entries; apply revalidates every fingerprint.
@@ -291,6 +340,9 @@ index 00000000..c3eae48c
 +			if err := r.validateStorageEntry(tx, e); err != nil {
 +				return err
 +			}
++			if err := r.reclaimArtifactHistoryGuard(tx, e); err != nil {
++				return err
++			}
 +			now, err := storageClock(tx)
 +			if err != nil {
 +				return err
@@ -310,6 +362,9 @@ index 00000000..c3eae48c
 +			}
 +
 +			if e.ObjectID != "" {
++				if err := r.reclaimArtifactHistoryGuard(tx, e); err != nil {
++					return err
++				}
 +				// Only this exact current manifest may reference the object. Another
 +				// manifest, backup/transfer hold, or foreign object prevents deletion.
 +				var a, b int64
@@ -378,6 +433,14 @@ index 00000000..c3eae48c
 +		if err := guard.check(ctx); err != nil {
 +			return err
 +		}
++		// Recheck immediately before unlink as well as before marking. This
++		// covers a retry after a marked receipt and a history row committed
++		// while the filesystem operation was interrupted.
++		if err := r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++			return r.reclaimArtifactHistoryGuard(tx, e)
++		}); err != nil {
++			return err
++		}
 +		root, err := r.openStorageRoot()
 +		if err != nil {
 +			return err
@@ -409,6 +472,11 @@ index 00000000..c3eae48c
 +			}
 +		}
 +	}
++	if e.Kind == "artifact" {
++		if err := r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error { return r.reclaimArtifactHistoryGuard(tx, e) }); err != nil {
++			return err
++		}
++	}
 +	return r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 +		if err := guard.fence(tx); err != nil {
 +			return err
@@ -416,9 +484,120 @@ index 00000000..c3eae48c
 +		return tx.Model(&receipt).Update("state", "complete").Error
 +	})
 +}
+diff --git a/internal/repo/storage_reclaim_history_test.go b/internal/repo/storage_reclaim_history_test.go
+new file mode 100644
+index 0000000..68bd6ef
+--- /dev/null
++++ b/internal/repo/storage_reclaim_history_test.go
+@@ -0,0 +1,105 @@
++package repo
++
++import (
++	"errors"
++	"testing"
++	"time"
++)
++
++func TestStorageReclaimProtectsOptionalArtifactHistoryBlob(t *testing.T) {
++	s, id, plan, _ := migrationFixture(t, false)
++	// Keep the history schema optional, matching PR7's additive migration.
++	if err := s.DB.Exec(`CREATE TABLE IF NOT EXISTS run_artifact_history (id TEXT PRIMARY KEY, run_id TEXT, artifact_id TEXT, blob_id TEXT, created_at DATETIME)`).Error; err != nil {
++		t.Fatal(err)
++	}
++	if err := s.DB.Exec(`INSERT INTO run_artifact_history(id,run_id,artifact_id,blob_id) VALUES(?,?,?,?)`, "h1", id, "artifact", "legacy").Error; err != nil {
++		t.Fatal(err)
++	}
++	var artifact StoragePlan
++	for _, e := range plan.Entries {
++		if e.Kind == "artifact" {
++			artifact.Entries = append(artifact.Entries, e)
++		}
++	}
++	artifact.ID = "history-plan"
++	artifact.Version = plan.Version
++	artifact.StoreID = plan.StoreID
++	artifact.Operation = "reclaim"
++	if len(artifact.Entries) != 1 {
++		t.Fatal("fixture artifact missing")
++	}
++	held, herr := artifactBlobHistoryHeld(s.DB, id, artifact.Entries[0].ArtifactID)
++	if herr != nil || !held {
++		t.Fatalf("history hold not detected: entry=%+v held=%v err=%v", artifact.Entries[0], held, herr)
++	}
++	if _, err := s.StorageReclaim(t.Context(), artifact, StorageOptions{Apply: true, Batch: 10}); !errors.Is(err, ErrStorageBusy) {
++		t.Fatal("history reference was reclaimed", err)
++	}
++	var chunks int64
++	s.DB.Model(&runArtifactBlobChunk{}).Where("run_id=? AND blob_id=?", id, "legacy").Count(&chunks)
++	if chunks == 0 {
++		t.Fatal("history-protected chunks deleted")
++	}
++}
++
++func TestStorageReclaimWithoutArtifactHistoryTableKeepsLegacyBehavior(t *testing.T) {
++	s, id, plan, _ := migrationFixture(t, false)
++	if err := s.DB.Migrator().DropTable("run_artifact_history"); err != nil {
++		t.Fatal(err)
++	}
++	var artifact StoragePlan
++	for _, e := range plan.Entries {
++		if e.Kind == "artifact" {
++			artifact.Entries = append(artifact.Entries, e)
++		}
++	}
++	artifact.ID = "no-history-plan"
++	artifact.Version = plan.Version
++	artifact.StoreID = plan.StoreID
++	artifact.Operation = "reclaim"
++	if _, err := s.StorageReclaim(t.Context(), artifact, StorageOptions{Apply: true, Batch: 10}); err != nil {
++		t.Fatal(err)
++	}
++	var blobs int64
++	s.DB.Model(&runArtifactBlobRow{}).Where("run_id=? AND id=?", id, "legacy").Count(&blobs)
++	if blobs != 1 {
++		t.Fatal("legacy behavior changed")
++	}
++}
++
++func TestStorageReclaimHistoryProtectsExternalObject(t *testing.T) {
++	s, id, plan, _ := migrationFixture(t, false)
++	if err := s.DB.Exec(`CREATE TABLE IF NOT EXISTS run_artifact_history (id TEXT PRIMARY KEY, run_id TEXT, artifact_id TEXT, blob_id TEXT, created_at DATETIME)`).Error; err != nil {
++		t.Fatal(err)
++	}
++	if _, err := s.StorageMigrate(t.Context(), plan, StorageOptions{Apply: true, Batch: 10, Observation: time.Hour}); err != nil {
++		t.Fatal(err)
++	}
++	fresh, err := s.StorageInventory(t.Context(), id, 100)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var a StorageEntry
++	for _, e := range fresh.Entries {
++		if e.Kind == "artifact" {
++			a = e
++		}
++	}
++	if a.ObjectID == "" {
++		t.Fatal("artifact did not migrate")
++	}
++	if err := s.DB.Exec(`INSERT INTO run_artifact_history(id,run_id,artifact_id,blob_id) VALUES(?,?,?,?)`, "h2", id, "artifact", a.ArtifactID).Error; err != nil {
++		t.Fatal(err)
++	}
++	rp, err := s.StorageReclaimPlan(t.Context(), id, 100)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, e := range rp.Entries {
++		if e.Kind == "artifact" {
++			if _, err := s.StorageReclaim(t.Context(), StoragePlan{ID: "object-history", Version: rp.Version, StoreID: rp.StoreID, Operation: "reclaim", Entries: []StorageEntry{e}}, StorageOptions{Apply: true, Batch: 1}); !errors.Is(err, ErrStorageBusy) {
++				t.Fatal("history-protected object reclaimed", err)
++			}
++		}
++	}
++}
 diff --git a/internal/repo/storage_reclaim_test.go b/internal/repo/storage_reclaim_test.go
 new file mode 100644
-index 00000000..bc1655d5
+index 0000000..bc1655d
 --- /dev/null
 +++ b/internal/repo/storage_reclaim_test.go
 @@ -0,0 +1,123 @@
@@ -546,7 +725,7 @@ index 00000000..bc1655d5
 +	}
 +}
 diff --git a/internal/repo/workspace_checkpoint_chunks.go b/internal/repo/workspace_checkpoint_chunks.go
-index 4df73237..daee6185 100644
+index 4df7323..daee618 100644
 --- a/internal/repo/workspace_checkpoint_chunks.go
 +++ b/internal/repo/workspace_checkpoint_chunks.go
 @@ -39,6 +39,9 @@ func (r *RunsRepo) openWorkspaceCheckpointArchive(runID string) (io.ReadCloser,
@@ -560,7 +739,7 @@ index 4df73237..daee6185 100644
  		return r.openWorkspaceCheckpointFile(item)
  	}
 diff --git a/internal/repo/workspace_checkpoint_files.go b/internal/repo/workspace_checkpoint_files.go
-index 52b7d3c1..f46fa5b7 100644
+index 52b7d3c..f46fa5b 100644
 --- a/internal/repo/workspace_checkpoint_files.go
 +++ b/internal/repo/workspace_checkpoint_files.go
 @@ -99,11 +99,15 @@ func (r *RunsRepo) saveWorkspaceCheckpointFile(ctx context.Context, runID, token
@@ -583,7 +762,7 @@ index 52b7d3c1..f46fa5b7 100644
  			return result.Error
  		}
 diff --git a/internal/repo/workspace_checkpoints.go b/internal/repo/workspace_checkpoints.go
-index d7708de9..0fcb3c2c 100644
+index 041dac0..eaea32a 100644
 --- a/internal/repo/workspace_checkpoints.go
 +++ b/internal/repo/workspace_checkpoints.go
 @@ -18,23 +18,24 @@ import (
@@ -630,7 +809,7 @@ index d7708de9..0fcb3c2c 100644
  	// by the holder's own clock, so it cannot tell another replica how long
 diff --git a/migrations/059_manual_storage_reclaim.sql b/migrations/059_manual_storage_reclaim.sql
 new file mode 100644
-index 00000000..db7411f1
+index 0000000..db7411f
 --- /dev/null
 +++ b/migrations/059_manual_storage_reclaim.sql
 @@ -0,0 +1,8 @@
