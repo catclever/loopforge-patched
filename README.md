@@ -20,7 +20,7 @@ Build repository for compiling patched **official release** images of [`Tencent/
 The `prs` input defaults to the following ordered, space-separated list. Plain numbers refer to upstream `Tencent/LoopForge`; fork PRs use `fork#<number>` and are queried only from `catclever/LoopForge`:
 
 ```text
-2112 2163 2174 2198 2209 2221 fork#1 fork#3 fork#4 2322 fork#7 fork#6 fork#8 2346 fork#9 fork#10 fork#11
+2112 2163 2174 2198 2209 2221 fork#1 fork#3 fork#4 2322 fork#7 fork#6 fork#8 2346 fork#9 fork#10 fork#11 fork#12
 ```
 
 The fork additions stay contiguous because they depend on each other: `fork#1` (external checkpoint/artifact storage), `fork#3` (migration, validation and SQL payload retirement; depends on #1), then `fork#4` (manual checkpoint/artifact reclamation; depends on #3). `fork#7` (workspace artifact editing with history and restore) depends on #1 and requires the history reclaim guard in #4. `fork#6` (shared child owner workspace restore) is based directly on v0.4.6 and is appended independently after #7. `fork#8` (artifact text editing UI) depends on #7. `fork#9` (backend-aware bounded large checkpoints and manual checkpoint API) and `fork#10` (manual storage compact/optimize) are independent increments on the same v0.4.6 + preceding patch-chain baseline; neither depends on the other. #10 extends the existing maintenance CLI without replacing migration/reclaim actions. New patches are appended in order of addition unless dependencies require otherwise. To build with upstream patches only, supply `2112 2163 2174 2198 2209 2221 2322` as `prs`.
@@ -37,6 +37,18 @@ For `v0.4.6`, the pinned sources are:
 - `fork/8.patch`: source `0f83b0cba425c699cc6c4b4ed6f63ceb8d959b52`, based on PR7 `72b6e118a229927407857cdf12ed7fbaa166f418`; unchanged frontend diff for Markdown/JSON/plain text editing UI.
 
 Each patch records its sources and adaptations. Other release tags require separate compatibility checks.
+
+### Separate baseline and approval issue #90 patches
+
+- `fork/11.patch` contains only baseline `187197e8` dialog / approval harness fixes
+  (`TestNoNativeDialogs` / `TestApprovalCardLayout`), adapted to fork#8's existing
+  async dialog and issue resolver stub. It contains no approval race changes.
+- `fork/12.patch` is the unchanged increment `187197e8..d8342ba139bf0bdfee729ad444ba549b9c9a03b6`
+  from `catclever/LoopForge` (`fix/approval-issue90-race`). It preserves hydrated run
+  fields across list refreshes, repaints late badge data, and rejects stale renders.
+  Its syntax harness addition shares a file with #11 but changes no same lines.
+  It applies both before and after #11 on the pinned chain through #10.
+- Sidebar sorting remains on `codex/sidebar-sort-optimization`; it is not included.
 
 ## 1. Check Your Server Architecture
 

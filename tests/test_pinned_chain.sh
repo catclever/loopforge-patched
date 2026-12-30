@@ -19,6 +19,13 @@ while read -r kind number; do
     git -C "$TEMP/source" apply --check "$ROOT/patches/v0.4.6/fork/10.patch"
     echo 'PASS fork#10 independently before fork#9'
   fi
+  if [[ "$kind:$number" == fork:11 ]]; then
+    git -C "$TEMP/source" apply --check "$ROOT/patches/v0.4.6/fork/12.patch"
+    git -C "$TEMP/source" apply "$ROOT/patches/v0.4.6/fork/12.patch"
+    git -C "$TEMP/source" apply --check "$patch"
+    git -C "$TEMP/source" apply -R "$ROOT/patches/v0.4.6/fork/12.patch"
+    echo 'PASS fork#12 independently before fork#11; fork#11 also applies after fork#12'
+  fi
   git -C "$TEMP/source" apply --check "$patch"
   git -C "$TEMP/source" apply "$patch"
   echo "PASS $kind#$number"
