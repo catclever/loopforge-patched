@@ -1,0 +1,404 @@
+diff --git a/cmd/agentflow-storage/compact.go b/cmd/agentflow-storage/compact.go
+new file mode 100644
+index 00000000..879a06ae
+--- /dev/null
++++ b/cmd/agentflow-storage/compact.go
+@@ -0,0 +1,45 @@
++package main
++
++import (
++	"agentflow/internal/storagecompact"
++	"context"
++	"database/sql"
++	"flag"
++	"fmt"
++	_ "github.com/go-sql-driver/mysql"
++	"io"
++	"os"
++	"strings"
++	"time"
++)
++
++func runCompact(args []string, out io.Writer) error {
++	f := flag.NewFlagSet("compact", flag.ContinueOnError)
++	apply := f.Bool("apply", false, "execute OPTIMIZE TABLE")
++	backup := f.String("backup-id", "", "verified backup identifier")
++	dsn := f.String("mysql-dsn", os.Getenv("AGENTFLOW_MYSQL_DSN"), "MySQL DSN")
++	dbname := f.String("database", "", "expected database identity")
++	datadir := f.String("data-dir", ".", "database filesystem path for free-space check")
++	timeout := f.Duration("timeout", 30*time.Minute, "maximum command duration")
++	if err := f.Parse(args); err != nil {
++		return err
++	}
++	if f.NArg() != 0 || *timeout <= 0 {
++		return fmt.Errorf("invalid arguments")
++	}
++	if strings.TrimSpace(*dsn) == "" {
++		return fmt.Errorf("AGENTFLOW_MYSQL_DSN is required")
++	}
++	db, err := sql.Open("mysql", *dsn)
++	if err != nil {
++		return err
++	}
++	defer db.Close()
++	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
++	defer cancel()
++	o := storagecompact.Options{Apply: *apply, BackupID: *backup, ExpectedDatabase: *dbname, DataDir: *datadir, AllowEnv: storagecompact.EnvEnabled(), MinFreeBytes: 1 << 30}
++	return storagecompact.Run(ctx, db, o, func(r storagecompact.TableReport) error {
++		_, err := fmt.Fprintf(out, "%s rows=%d data=%d index=%d elapsed=%s\n", r.Table, r.Rows, r.DataLength, r.IndexLength, r.Duration)
++		return err
++	})
++}
+diff --git a/cmd/agentflow-storage/main.go b/cmd/agentflow-storage/main.go
+index 446e5400..b9cbb4d0 100644
+--- a/cmd/agentflow-storage/main.go
++++ b/cmd/agentflow-storage/main.go
+@@ -21,9 +21,12 @@ func main() {
+ }
+ func run(args []string, out io.Writer) error {
+ 	if len(args) == 0 {
+-		return fmt.Errorf("usage: agentflow-storage inventory|migrate|verify|legacy-purge|reclaim [flags]")
++		return fmt.Errorf("usage: agentflow-storage inventory|migrate|verify|legacy-purge|reclaim|compact [flags]")
+ 	}
+ 	action := args[0]
++	if action == "compact" {
++		return runCompact(args[1:], out)
++	}
+ 	flags := flag.NewFlagSet("agentflow-storage", flag.ContinueOnError)
+ 	planPath := flags.String("plan", "", "reviewed inventory plan JSON")
+ 	dryRun := flags.Bool("dry-run", false, "generate a reclaim plan or preview without mutation")
+diff --git a/cmd/agentflow-storage/main_test.go b/cmd/agentflow-storage/main_test.go
+index e4200290..dde1976a 100644
+--- a/cmd/agentflow-storage/main_test.go
++++ b/cmd/agentflow-storage/main_test.go
+@@ -13,3 +13,12 @@ func TestStorageCommandRejectsUnsafeShapeBeforeConnecting(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestCompactCommandRejectsInvalidShapeBeforeConnecting(t *testing.T) {
++	t.Setenv("AGENTFLOW_MYSQL_DSN", "")
++	for _, args := range [][]string{{"compact"}, {"compact", "--timeout=0s"}, {"compact", "unexpected"}, {"compact", "--unknown"}} {
++		if err := run(args, &bytes.Buffer{}); err == nil {
++			t.Fatalf("accepted %v", args)
++		}
++	}
++}
+diff --git a/docs/external-checkpoint-storage.md b/docs/external-checkpoint-storage.md
+index 07099370..011b979f 100644
+--- a/docs/external-checkpoint-storage.md
++++ b/docs/external-checkpoint-storage.md
+@@ -6,6 +6,15 @@ job metadata. Existing inline checkpoints, checkpoint chunks and artifact chunks
+ remain readable when their manifest has no `storage_object_id`.
+ 
+ This change does **not** migrate, purge or garbage-collect old payloads or files.
++
++Retention/purge never shrinks SQL tables automatically. Operators may run
++`agentflow-storage compact` separately after a verified backup. Without
++`--apply` it only reports the two chunk tables and free disk space. Applying
++requires `--apply`, a non-empty `--backup-id`, matching `--database`,
++`AGENTFLOW_STORAGE_COMPACT=true`, and at least 1 GiB plus the estimated table
++size free. Tables are processed serially with `OPTIMIZE TABLE`; a failure stops
++without deleting rows. InnoDB physical files may shrink depending on its
++tablespace configuration.
+ It does not change checkpoint capture exclusions or the existing 12 MiB inline,
+ 512 MiB compressed, 2 GiB expanded and 4 MiB transfer limits. The streamed artifact
+ limit remains 20 MiB. Small `run_artifacts.content` text bodies remain in SQL.
+diff --git a/internal/storagecompact/compact.go b/internal/storagecompact/compact.go
+new file mode 100644
+index 00000000..65c5149b
+--- /dev/null
++++ b/internal/storagecompact/compact.go
+@@ -0,0 +1,139 @@
++package storagecompact
++
++import (
++	"context"
++	"database/sql"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"syscall"
++	"time"
++)
++
++var Tables = []string{"run_workspace_checkpoint_chunks", "run_artifact_blob_chunks"}
++
++type TableReport struct {
++	Table                                    string
++	Rows, DataLength, IndexLength, FreeBytes uint64
++	Duration                                 time.Duration
++}
++type Options struct {
++	Apply                               bool
++	BackupID, ExpectedDatabase, DataDir string
++	AllowEnv                            string
++	MinFreeBytes                        uint64
++}
++
++func Validate(o Options, actualDatabase string, freeBytes uint64, estimated uint64) error {
++	if !o.Apply {
++		return nil
++	}
++	if strings.TrimSpace(o.BackupID) == "" {
++		return errors.New("--apply requires a non-empty --backup-id")
++	}
++	if !strings.EqualFold(strings.TrimSpace(o.AllowEnv), "true") {
++		return errors.New("--apply requires AGENTFLOW_STORAGE_COMPACT=true")
++	}
++	if strings.TrimSpace(o.ExpectedDatabase) == "" || actualDatabase != o.ExpectedDatabase {
++		return errors.New("database identity check failed")
++	}
++	if estimated > ^uint64(0)-o.MinFreeBytes || freeBytes < estimated+o.MinFreeBytes {
++		return fmt.Errorf("insufficient disk space: free=%d required=%d", freeBytes, estimated+o.MinFreeBytes)
++	}
++	return nil
++}
++
++func FreeBytes(path string) (uint64, error) {
++	var s syscall.Statfs_t
++	if err := syscall.Statfs(path, &s); err != nil {
++		return 0, err
++	}
++	return s.Bavail * uint64(s.Bsize), nil
++}
++
++func Run(ctx context.Context, db *sql.DB, o Options, out func(TableReport) error) error {
++	if db == nil {
++		return errors.New("database is required")
++	}
++	var actual string
++	if err := db.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&actual); err != nil {
++		return err
++	}
++	var free uint64
++	if o.DataDir == "" {
++		o.DataDir = "."
++	}
++	free, err := FreeBytes(filepath.Clean(o.DataDir))
++	if err != nil {
++		return err
++	}
++	reports := make([]TableReport, 0, len(Tables))
++	var estimate uint64
++	for _, table := range Tables {
++		var r TableReport
++		r.Table = table
++		q := `SELECT TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?`
++		if err := db.QueryRowContext(ctx, q, table).Scan(&r.Rows, &r.DataLength, &r.IndexLength); err != nil {
++			return fmt.Errorf("inspect %s: %w", table, err)
++		}
++		if r.DataLength > ^uint64(0)-r.IndexLength {
++			return errors.New("table size overflow")
++		}
++		r.FreeBytes = r.DataLength + r.IndexLength
++		if estimate > ^uint64(0)-r.FreeBytes {
++			return errors.New("total size overflow")
++		}
++		estimate += r.FreeBytes
++		reports = append(reports, r)
++	}
++	if err := Validate(o, actual, free, estimate); err != nil {
++		return err
++	}
++	if !o.Apply {
++		for _, r := range reports {
++			if err := out(r); err != nil {
++				return err
++			}
++		}
++		return nil
++	}
++	for i, r := range reports {
++		start := time.Now()
++		rows, err := db.QueryContext(ctx, "OPTIMIZE TABLE `"+r.Table+"`")
++		if err != nil {
++			return fmt.Errorf("optimize %s: %w", r.Table, err)
++		}
++		statusOK := false
++		for rows.Next() {
++			var table, op, kind, message string
++			if err := rows.Scan(&table, &op, &kind, &message); err != nil {
++				rows.Close()
++				return err
++			}
++			if strings.EqualFold(kind, "error") {
++				rows.Close()
++				return fmt.Errorf("optimize %s: %s", r.Table, message)
++			}
++			if strings.EqualFold(kind, "status") && strings.EqualFold(message, "OK") {
++				statusOK = true
++			}
++		}
++		err = rows.Err()
++		rows.Close()
++		if err != nil {
++			return err
++		}
++		if !statusOK {
++			return fmt.Errorf("optimize %s: no successful table status", r.Table)
++		}
++		reports[i].Duration = time.Since(start)
++		if err := out(reports[i]); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func EnvEnabled() string { return strings.TrimSpace(os.Getenv("AGENTFLOW_STORAGE_COMPACT")) }
+diff --git a/internal/storagecompact/compact_test.go b/internal/storagecompact/compact_test.go
+new file mode 100644
+index 00000000..de477fb6
+--- /dev/null
++++ b/internal/storagecompact/compact_test.go
+@@ -0,0 +1,30 @@
++package storagecompact
++
++import "testing"
++
++func TestValidateGatesApply(t *testing.T) {
++	o := Options{Apply: true, ExpectedDatabase: "agentflow", AllowEnv: "true", BackupID: "b"}
++	for n, m := range map[string]func(*Options){"backup": func(x *Options) { x.BackupID = "" }, "env": func(x *Options) { x.AllowEnv = "" }, "identity": func(x *Options) { x.ExpectedDatabase = "other" }} {
++		x := o
++		m(&x)
++		if err := Validate(x, "agentflow", 10, 1); err == nil {
++			t.Errorf("%s accepted", n)
++		}
++	}
++	if err := Validate(Options{}, "", 0, 999); err != nil {
++		t.Fatal(err)
++	}
++}
++func TestValidateDisk(t *testing.T) {
++	o := Options{Apply: true, BackupID: "b", ExpectedDatabase: "db", AllowEnv: "true", MinFreeBytes: 5}
++	if err := Validate(o, "db", 10, 6); err == nil {
++		t.Fatal("disk shortage accepted")
++	}
++}
++
++func TestValidateRejectsOverflow(t *testing.T) {
++	o := Options{Apply: true, BackupID: "b", ExpectedDatabase: "db", AllowEnv: "true", MinFreeBytes: 5}
++	if err := Validate(o, "db", 100, ^uint64(0)-1); err == nil {
++		t.Fatal("overflow accepted")
++	}
++}
+diff --git a/internal/storagecompact/run_test.go b/internal/storagecompact/run_test.go
+new file mode 100644
+index 00000000..74cf09aa
+--- /dev/null
++++ b/internal/storagecompact/run_test.go
+@@ -0,0 +1,111 @@
++package storagecompact
++
++import (
++	"context"
++	"database/sql"
++	"database/sql/driver"
++	"fmt"
++	"io"
++	"strings"
++	"testing"
++)
++
++type compactConnector struct {
++	queries        *[]string
++	optimizeStatus string
++}
++
++func (c compactConnector) Connect(context.Context) (driver.Conn, error) { return compactConn{c}, nil }
++func (c compactConnector) Driver() driver.Driver                        { return compactDriver{c} }
++
++type compactDriver struct{ c compactConnector }
++
++func (d compactDriver) Open(string) (driver.Conn, error) { return compactConn{d.c}, nil }
++
++type compactConn struct{ c compactConnector }
++
++func (c compactConn) Prepare(string) (driver.Stmt, error) {
++	return nil, fmt.Errorf("unexpected prepare")
++}
++func (c compactConn) Close() error              { return nil }
++func (c compactConn) Begin() (driver.Tx, error) { return nil, fmt.Errorf("unexpected transaction") }
++func (c compactConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
++	*c.c.queries = append(*c.c.queries, q)
++	switch {
++	case q == "SELECT DATABASE()":
++		return &compactRows{values: [][]driver.Value{{"testdb"}}}, nil
++	case strings.Contains(q, "information_schema.TABLES"):
++		return &compactRows{values: [][]driver.Value{{int64(1), int64(16), int64(8)}}}, nil
++	case strings.HasPrefix(q, "OPTIMIZE TABLE"):
++		kind := "status"
++		if c.c.optimizeStatus != "OK" {
++			kind = "error"
++		}
++		return &compactRows{values: [][]driver.Value{{"testdb.table", "optimize", kind, c.c.optimizeStatus}}}, nil
++	}
++	return nil, fmt.Errorf("unexpected query %s", q)
++}
++
++type compactRows struct {
++	values [][]driver.Value
++	pos    int
++}
++
++func (r *compactRows) Columns() []string {
++	n := 1
++	if len(r.values) > 0 {
++		n = len(r.values[0])
++	}
++	cols := make([]string, n)
++	for i := range cols {
++		cols[i] = fmt.Sprint(i)
++	}
++	return cols
++}
++func (r *compactRows) Close() error { return nil }
++func (r *compactRows) Next(dest []driver.Value) error {
++	if r.pos == len(r.values) {
++		return io.EOF
++	}
++	copy(dest, r.values[r.pos])
++	r.pos++
++	return nil
++}
++
++func TestRunDryRunAndOptimizeStatus(t *testing.T) {
++	for _, tc := range []struct {
++		name         string
++		apply        bool
++		status       string
++		wantError    bool
++		wantOptimize int
++	}{
++		{"dry-run", false, "OK", false, 0},
++		{"apply", true, "OK", false, 2},
++		{"server-error", true, "table is corrupt", true, 1},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var queries []string
++			db := sql.OpenDB(compactConnector{&queries, tc.status})
++			defer db.Close()
++			o := Options{Apply: tc.apply, BackupID: "test-backup", ExpectedDatabase: "testdb", DataDir: t.TempDir(), AllowEnv: "true"}
++			var reports []TableReport
++			err := Run(t.Context(), db, o, func(r TableReport) error { reports = append(reports, r); return nil })
++			if (err != nil) != tc.wantError {
++				t.Fatalf("err=%v", err)
++			}
++			optimized := 0
++			for _, q := range queries {
++				if strings.HasPrefix(q, "OPTIMIZE TABLE") {
++					optimized++
++				}
++			}
++			if optimized != tc.wantOptimize {
++				t.Fatalf("optimized %d tables", optimized)
++			}
++			if !tc.wantError && len(reports) != 2 {
++				t.Fatalf("reports=%v", reports)
++			}
++		})
++	}
++}

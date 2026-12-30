@@ -1,0 +1,2021 @@
+diff --git a/docs/large-workspace-checkpoints.md b/docs/large-workspace-checkpoints.md
+new file mode 100644
+index 00000000..0529ef62
+--- /dev/null
++++ b/docs/large-workspace-checkpoints.md
+@@ -0,0 +1,70 @@
++# 后端感知的大工作区 checkpoint 与手动保存
++
++本开发线基于 v0.4.6 与当前完整补丁链；新增内容不包含 compact、迁移、清理 SQL、GC 或部署行为。未配置或身份校验失败时仍为压缩 512MiB、tar 流 2GiB、100000 条目；已验证外置 store 默认压缩 4GiB、tar 流 16GiB、500000 条目。inline 12MiB、RPC chunk 4MiB、流式 artifact 20MiB 不变。
++
++## 配置
++
++API、Worker 与 Runner 需要一致配置；所有值有限，零/负数/解析失败拒绝操作，不能表示无限。默认从环境按操作读取。
++
++| 环境变量 | 默认 | 含义 |
++|---|---|---|
++| `AGENTFLOW_CHECKPOINT_MAX_COMPRESSED_BYTES` | SQL/兼容 536870912；外置 4294967296 | 每归档压缩字节，最高 1TiB |
++| `AGENTFLOW_CHECKPOINT_MAX_TAR_BYTES` | SQL/兼容 2147483648；外置 17179869184 | 完整展开 tar 流含 header/padding，最高 16TiB |
++| `AGENTFLOW_CHECKPOINT_MAX_ENTRIES` | SQL/兼容 100000；外置 500000 | 每归档条目，最高 1000000 |
++| `AGENTFLOW_CHECKPOINT_STORE_MAX_BYTES` | 214748364800 | 受管存储/scratch/恢复父目录软预算，至少大于等于压缩上限 |
++| `AGENTFLOW_CHECKPOINT_MIN_FREE_BYTES` | 67108864 | 最小可用磁盘空间，另预留一个最多 4MiB 写窗口 |
++| `AGENTFLOW_CHECKPOINT_OPERATION_TIMEOUT` | 5m | 保存操作总预算 |
++| `AGENTFLOW_CHECKPOINT_RESTORE_TIMEOUT` | 10m | 恢复操作总预算 |
++| `AGENTFLOW_CHECKPOINT_TRANSFER_IDLE` | 5m | Runner transfer 无活动超时；仍需调用现有 Sweep |
++| `AGENTFLOW_CHECKPOINT_SCRATCH_DIR` | `$TMPDIR/agentflow-checkpoint-transfers` | Runner 私有 scratch，绝对路径、0700；不要放进 run 工作区 |
++
++示例（不是生产容量建议）：
++
++```sh
++AGENTFLOW_CHECKPOINT_MAX_COMPRESSED_BYTES=8589934592
++AGENTFLOW_CHECKPOINT_MAX_TAR_BYTES=34359738368
++AGENTFLOW_CHECKPOINT_STORE_MAX_BYTES=214748364800
++AGENTFLOW_CHECKPOINT_MIN_FREE_BYTES=21474836480
++AGENTFLOW_CHECKPOINT_OPERATION_TIMEOUT=60m
++AGENTFLOW_CHECKPOINT_RESTORE_TIMEOUT=60m
++AGENTFLOW_CHECKPOINT_TRANSFER_IDLE=15m
++AGENTFLOW_CHECKPOINT_SCRATCH_DIR=/srv/loopforge-runner-checkpoint-tmp
++```
++
++目录必须位于有足够空间的 scratch/持久盘，不能使用小容量容器 `/tmp`。平台最终文件仍用 PR1 的 `AGENTFLOW_STORAGE_ROOT`。同机多个平台容器必须共享相同存储挂载和锁文件；目录保留 `.checkpoint-budget.lock`，禁止删除/重建活动锁。恢复目标的父目录也保留该元数据锁，失败只清恢复 staging。
++
++## 传输与兼容
++
++超过任一旧默认预算时，Engine 先查询 `checkpoint_capabilities`，必须获得 protocol 2 及不低于平台策略的压缩/展开/条目能力，然后发送完整策略；Runner 固定该 transfer 的策略。旧 Runner/Worker、不足能力或不遵守协商的 inline 响应明确失败，不退回 inline。兼容策略保留旧 Runner 的小快照 fallback；未协商的旧客户端在新 Runner 上仍受旧上限限制。
++
++新写入仍只有文件+元数据，不回退 SQL。旧 SQL inline/chunks 继续读取，并受配置与旧 512MiB 上限两者的较小值保护；inline 在查询正文前检查 LENGTH。外置读取受新压缩策略保护。`WorkspaceCheckpointArchive` 这一兼容内存接口保持最多 512MiB，超出必须使用 streaming open；Engine 保存与恢复不使用该内存接口。
++
++## 内存、磁盘与 lease
++
++- capture/tar/gzip、校验、文件存储、4MiB 传输、恢复全部流式。校验只解析 tar 并丢弃正文，验证 gzip CRC、长度和路径/类型；不再额外解压一整份临时工作区。
++- 路径与条目 map 随条目数增长；条目数单独有限。secret/exclude/Git tracked 例外及不能覆盖已有工作区的保护不变。
++- 同目录使用跨进程 flock 串行写预算，开始统计既有文件；每操作 Meter 累计写入，最多每 4MiB 重查剩余空间，避免每个小文件反复全目录扫描。Runner append 每个 chunk 重新取得目录锁并盘点，未完成文件也计入预算。
++- 预算是应用软保护，不是文件系统硬 quota；其他进程或不共享锁的旧版本仍可写盘。生产使用独立有界文件系统/project quota，store 与 workspace/MySQL 隔离。目录初始统计有元数据扫描开销；大量对象/超大条目数需压测。
++- Engine 长保存/恢复每 20 秒检查并续 workspace lease；过期/丢 token/DB 失败则取消，不能复活过期 lease。恢复发布目录前再次检查 context。RPC 仍有 caller deadline、bounded 单消息和现有取消协议，不扩大 HTTP 20MiB envelope。
++- 超限/磁盘不足/能力不足时保存失败，不更新 manifest、不授权清工作区、不回退 SQL。失败发布可能留下 PR1 prepared 文件，回收属于后续维护方案。
++
++当前预算驱动使用 Unix statfs/flock；其他平台明确拒绝而不是跳过保护，非 Unix Runner 尚未验证。本 PR 面向当前 Linux 文件存储部署。
++
++## 验证与上线
++
++上线需另行授权；外置 store 的新默认值需要匹配平台/Worker/Runner，先显式设置旧限额验证兼容，再在独立测试卷调高参数。观测压缩/展开量、磁盘峰值与吞吐；源码、capture 临时文件、最终对象和恢复 staging 会同时占盘，软预算不代表整个宿主已预留最坏空间。
++
++```sh
++go test ./internal/checkpointpolicy ./internal/runtime -run 'Test.*Checkpoint|TestDiskBudget|TestDefaultAndFinite'
++# 显式大 IO，至少数 GiB scratch，不能指向生产 store
++TMPDIR=/scratch/loopforge-test AGENTFLOW_TEST_LARGE_CHECKPOINT=1 \
++  go test ./internal/runtime -run '^TestLargeCheckpointOptInRoundTrip$' -v -timeout=10m
++```
++
++真实大测试分别使用不可压缩的 513MiB 内容和超过 2GiB 的可压缩内容，capture→校验→恢复→SHA 比对。普通 CI 默认跳过该测试。真实跨主机大传输/掉电/配额文件系统需另做部署验收。
++
++回滚先恢复旧默认策略并处理已超过旧预算的对象；不能将 SQL-only 或不支持大对象的旧二进制当作安全回滚版。保留 PR1 兼容文件 reader 与大策略读取能力，禁止通过清 pointer 掩盖旧版无法读取的问题。
++
++## 手动 API
++
++`POST /api/runs/{id}/workspace/checkpoint` 使用现有登录与项目权限，并要求工作区写权限。运行不存在返回 404；只读用户返回 403；已清理返回 410；执行中、共享子工作区、活动终端/子任务/会话或 lease 冲突返回 409。共享子工作区应对 owner run 调用。成功返回 runID、status、storage_object_id、generation、sha256、bytes。操作同步完成，沿用 workspace lease、外置对象身份校验和预算；不会清理工作区或自动触发 compact。
+diff --git a/internal/checkpointpolicy/disk.go b/internal/checkpointpolicy/disk.go
+new file mode 100644
+index 00000000..3145e5ab
+--- /dev/null
++++ b/internal/checkpointpolicy/disk.go
+@@ -0,0 +1,162 @@
++package checkpointpolicy
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"io/fs"
++	"os"
++	"path/filepath"
++	"time"
++)
++
++// Acquire serializes reservations across processes sharing a storage root.
++// The filesystem must support advisory locks; use an OS quota for hard isolation
++// from unrelated applications. Lock files are never unlinked/recreated.
++func Acquire(ctx context.Context, dir string, reserve int64, l Limits) (func(), error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	lockPath := filepath.Join(dir, ".checkpoint-budget.lock")
++	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
++	if err != nil {
++		return nil, err
++	}
++	actual, err := os.Lstat(lockPath)
++	opened, statErr := lock.Stat()
++	if err != nil || statErr != nil || !actual.Mode().IsRegular() || !os.SameFile(actual, opened) {
++		lock.Close()
++		return nil, fmt.Errorf("unsafe checkpoint budget lock")
++	}
++
++	for {
++		if err := lockBudget(lock); err == nil {
++			break
++		} else if !budgetBusy(err) {
++			lock.Close()
++			return nil, err
++		}
++		select {
++		case <-ctx.Done():
++			lock.Close()
++			return nil, ctx.Err()
++		case <-time.After(25 * time.Millisecond):
++		}
++	}
++	release := func() { unlockBudget(lock); lock.Close() }
++	free, err := Available(dir)
++	if err != nil {
++		release()
++		return nil, err
++	}
++	reserve = min(reserve, 4<<20) // Reserve one bounded write window; recheck while streaming.
++	if reserve < 0 || free < l.MinFree || reserve > free-l.MinFree {
++		release()
++		return nil, fmt.Errorf("checkpoint filesystem budget: insufficient free space")
++	}
++	var used int64
++	entries := 0
++	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		if walkErr != nil {
++			return walkErr
++		}
++		entries++
++		if entries > 1000000 {
++			return fmt.Errorf("storage inventory too large")
++		}
++		if d.Type().IsRegular() {
++			info, err := d.Info()
++			if err != nil {
++				return err
++			}
++			if info.Size() > l.StoreBytes-used {
++				return fmt.Errorf("checkpoint store quota exceeded")
++			}
++			used += info.Size()
++		}
++		return nil
++	})
++	if err != nil || reserve > l.StoreBytes-used {
++		release()
++		if err != nil {
++			return nil, err
++		}
++		return nil, fmt.Errorf("checkpoint store quota exceeded")
++	}
++	return release, nil
++}
++
++// Meter counts a stream across multiple restored files without rescanning the
++// complete tree per entry or network chunk. Caller holds the directory budget
++// lock for its lifetime. Unrelated writers require an OS/project quota.
++type Meter struct {
++	ctx         context.Context
++	dir         string
++	l           Limits
++	used, since int64
++	initialized bool
++}
++type meteredWriter struct {
++	meter  *Meter
++	writer io.Writer
++}
++
++func NewMeter(ctx context.Context, dir string, l Limits) *Meter {
++	return &Meter{ctx: ctx, dir: dir, l: l, since: 4 << 20}
++}
++func (m *Meter) Wrap(w io.Writer) io.Writer { return &meteredWriter{m, w} }
++func Writer(ctx context.Context, w io.Writer, dir string, l Limits) io.Writer {
++	return NewMeter(ctx, dir, l).Wrap(w)
++}
++func (w *meteredWriter) Write(p []byte) (int, error) {
++	m := w.meter
++	if err := m.ctx.Err(); err != nil {
++		return 0, err
++	}
++	if !m.initialized {
++		err := filepath.WalkDir(m.dir, func(path string, d fs.DirEntry, e error) error {
++			if err := m.ctx.Err(); err != nil {
++				return err
++			}
++			if e != nil {
++				return e
++			}
++			if d.Type().IsRegular() {
++				i, e := d.Info()
++				if e != nil {
++					return e
++				}
++				if i.Size() > m.l.StoreBytes-m.used {
++					return errors.New("checkpoint store quota exceeded")
++				}
++				m.used += i.Size()
++			}
++			return nil
++		})
++		if err != nil {
++			return 0, err
++		}
++		m.initialized = true
++	}
++	if int64(len(p)) > m.l.StoreBytes-m.used {
++		return 0, errors.New("checkpoint store quota exceeded")
++	}
++	if m.since >= 4<<20 {
++		free, err := Available(m.dir)
++		if err != nil {
++			return 0, err
++		}
++		if free < m.l.MinFree+int64(len(p)) {
++			return 0, errors.New("checkpoint free-space safety threshold reached")
++		}
++		m.since = 0
++	}
++	n, err := w.writer.Write(p)
++	m.used += int64(n)
++	m.since += int64(n)
++	return n, err
++}
+diff --git a/internal/checkpointpolicy/disk_other.go b/internal/checkpointpolicy/disk_other.go
+new file mode 100644
+index 00000000..c7494d6a
+--- /dev/null
++++ b/internal/checkpointpolicy/disk_other.go
+@@ -0,0 +1,16 @@
++//go:build !unix
++
++package checkpointpolicy
++
++import (
++	"fmt"
++	"os"
++)
++
++func Available(string) (int64, error) {
++	return 0, fmt.Errorf("checkpoint disk budgets require a supported Unix filesystem")
++}
++func lockBudget(*os.File) error { return fmt.Errorf("checkpoint reservation locking unsupported") }
++func unlockBudget(*os.File)     {}
++
++func budgetBusy(error) bool { return false }
+diff --git a/internal/checkpointpolicy/disk_unix.go b/internal/checkpointpolicy/disk_unix.go
+new file mode 100644
+index 00000000..99c76f6e
+--- /dev/null
++++ b/internal/checkpointpolicy/disk_unix.go
+@@ -0,0 +1,24 @@
++//go:build unix
++
++package checkpointpolicy
++
++import (
++	"errors"
++	"os"
++	"syscall"
++)
++
++func Available(path string) (int64, error) {
++	var s syscall.Statfs_t
++	err := syscall.Statfs(path, &s)
++	if err != nil {
++		return 0, err
++	}
++	return int64(s.Bavail) * int64(s.Bsize), nil
++}
++func lockBudget(f *os.File) error { return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) }
++func unlockBudget(f *os.File)     { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }
++
++func budgetBusy(err error) bool {
++	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
++}
+diff --git a/internal/checkpointpolicy/policy.go b/internal/checkpointpolicy/policy.go
+new file mode 100644
+index 00000000..0420dec2
+--- /dev/null
++++ b/internal/checkpointpolicy/policy.go
+@@ -0,0 +1,82 @@
++// Package checkpointpolicy shares finite checkpoint budgets across capture,
++// storage, transport and restore. Invalid configuration always fails closed.
++package checkpointpolicy
++
++import (
++	"fmt"
++	"os"
++	"strconv"
++	"time"
++)
++
++const LegacyArchive int64 = 512 << 20
++const LegacyExpanded int64 = 2 << 30
++
++type Limits struct {
++	Archive, Expanded        int64
++	Entries                  int
++	MinFree, StoreBytes      int64
++	Operation, Restore, Idle time.Duration
++}
++
++func Load() (Limits, error) {
++	return load(false)
++}
++
++// LoadForStore selects bounded large defaults only after the caller has
++// validated the registered external store marker and identity.
++func LoadForStore(external bool) (Limits, error) {
++	l, err := load(external)
++	if !external {
++		l = l.Legacy()
++	}
++	return l, err
++}
++
++func load(external bool) (Limits, error) {
++	l := Limits{Archive: LegacyArchive, Expanded: LegacyExpanded, Entries: 100000, MinFree: 64 << 20, StoreBytes: 200 << 30, Operation: 5 * time.Minute, Restore: 10 * time.Minute, Idle: 5 * time.Minute}
++	if external {
++		l.Archive, l.Expanded, l.Entries = 4<<30, 16<<30, 500000
++	}
++	for key, dest := range map[string]*int64{"AGENTFLOW_CHECKPOINT_MAX_COMPRESSED_BYTES": &l.Archive, "AGENTFLOW_CHECKPOINT_MAX_TAR_BYTES": &l.Expanded, "AGENTFLOW_CHECKPOINT_MIN_FREE_BYTES": &l.MinFree, "AGENTFLOW_CHECKPOINT_STORE_MAX_BYTES": &l.StoreBytes} {
++		if v := os.Getenv(key); v != "" {
++			n, err := strconv.ParseInt(v, 10, 64)
++			if err != nil || n <= 0 || n > 1<<44 {
++				return l, fmt.Errorf("invalid %s", key)
++			}
++			*dest = n
++		}
++	}
++	if v := os.Getenv("AGENTFLOW_CHECKPOINT_MAX_ENTRIES"); v != "" {
++		n, err := strconv.Atoi(v)
++		if err != nil || n <= 0 || n > 1000000 {
++			return l, fmt.Errorf("invalid checkpoint entry budget")
++		}
++		l.Entries = n
++	}
++	for key, dest := range map[string]*time.Duration{"AGENTFLOW_CHECKPOINT_OPERATION_TIMEOUT": &l.Operation, "AGENTFLOW_CHECKPOINT_RESTORE_TIMEOUT": &l.Restore, "AGENTFLOW_CHECKPOINT_TRANSFER_IDLE": &l.Idle} {
++		if v := os.Getenv(key); v != "" {
++			d, err := time.ParseDuration(v)
++			if err != nil || d <= 0 || d > 24*time.Hour {
++				return l, fmt.Errorf("invalid %s", key)
++			}
++			*dest = d
++		}
++	}
++	if l.Archive > 1<<40 || l.Expanded > 1<<44 || l.StoreBytes < l.Archive {
++		return l, fmt.Errorf("inconsistent checkpoint byte budgets")
++	}
++	return l, nil
++}
++func (l Limits) Large() bool {
++	return l.Archive > LegacyArchive || l.Expanded > LegacyExpanded || l.Entries > 100000
++}
++
++// Legacy clamps every budget to the historical SQL checkpoint contract.  It is
++// used whenever the target has not been proven to be the registered file store.
++func (l Limits) Legacy() Limits {
++	l.Archive = min(l.Archive, LegacyArchive)
++	l.Expanded = min(l.Expanded, LegacyExpanded)
++	l.Entries = min(l.Entries, 100000)
++	return l
++}
+diff --git a/internal/checkpointpolicy/policy_test.go b/internal/checkpointpolicy/policy_test.go
+new file mode 100644
+index 00000000..dbb61172
+--- /dev/null
++++ b/internal/checkpointpolicy/policy_test.go
+@@ -0,0 +1,90 @@
++package checkpointpolicy
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++func TestDefaultAndFinitePolicy(t *testing.T) {
++	l, e := Load()
++	if e != nil || l.Archive != 512<<20 || l.Expanded != 2<<30 || l.Entries != 100000 || l.Large() {
++		t.Fatal(l, e)
++	}
++	for _, v := range []string{"0", "-1", "garbage", "999999999999999999999"} {
++		t.Setenv("AGENTFLOW_CHECKPOINT_MAX_COMPRESSED_BYTES", v)
++		if _, e := Load(); e == nil {
++			t.Fatal(v)
++		}
++	}
++	t.Setenv("AGENTFLOW_CHECKPOINT_MAX_COMPRESSED_BYTES", "8589934592")
++	l, e = Load()
++	if e != nil || !l.Large() {
++		t.Fatal(l, e)
++	}
++}
++func TestDiskBudgetQuotaWatermarkAndLock(t *testing.T) {
++	dir := t.TempDir()
++	l, _ := Load()
++	l.MinFree = 1
++	l.StoreBytes = 1024
++	if e := os.WriteFile(filepath.Join(dir, "existing"), make([]byte, 900), 0600); e != nil {
++		t.Fatal(e)
++	}
++	if release, e := Acquire(t.Context(), dir, 200, l); e == nil {
++		release()
++		t.Fatal("quota bypass")
++	}
++	release, e := Acquire(t.Context(), dir, 100, l)
++	if e != nil {
++		t.Fatal(e)
++	}
++	defer release()
++	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
++	defer cancel()
++	if r, e := Acquire(ctx, dir, 1, l); e == nil {
++		r()
++		t.Fatal("concurrent reservation accepted")
++	}
++	if _, e := io.Copy(Writer(t.Context(), io.Discard, dir, l), bytes.NewReader(make([]byte, 200))); e == nil {
++		t.Fatal("stream quota bypass")
++	}
++	l.MinFree = 1 << 62
++	if _, e := io.Copy(Writer(t.Context(), io.Discard, dir, l), bytes.NewReader([]byte("a"))); e == nil {
++		t.Fatal("watermark bypass")
++	}
++}
++
++func TestExternalStoreDefaultsAndLegacyClamp(t *testing.T) {
++	l, err := LoadForStore(true)
++	if err != nil || l.Archive != 4<<30 || l.Expanded != 16<<30 || l.Entries != 500000 {
++		t.Fatal(l, err)
++	}
++	legacy := l.Legacy()
++	if legacy.Large() || legacy.Archive != LegacyArchive || legacy.Expanded != LegacyExpanded {
++		t.Fatal(legacy)
++	}
++	t.Setenv("AGENTFLOW_CHECKPOINT_MAX_COMPRESSED_BYTES", "12345")
++	l, err = LoadForStore(true)
++	if err != nil || l.Archive != 12345 {
++		t.Fatal(l, err)
++	}
++}
++
++func TestUnverifiedStoreCannotRaiseLegacyBudgets(t *testing.T) {
++	t.Setenv("AGENTFLOW_CHECKPOINT_MAX_COMPRESSED_BYTES", "8589934592")
++	t.Setenv("AGENTFLOW_CHECKPOINT_MAX_TAR_BYTES", "34359738368")
++	t.Setenv("AGENTFLOW_CHECKPOINT_MAX_ENTRIES", "999999")
++	l, err := LoadForStore(false)
++	if err != nil || l.Large() {
++		t.Fatal(l, err)
++	}
++	l, err = LoadForStore(true)
++	if err != nil || !l.Large() {
++		t.Fatal(l, err)
++	}
++}
+diff --git a/internal/domain/runner_workspace.go b/internal/domain/runner_workspace.go
+index d91b4edc..b32d3815 100644
+--- a/internal/domain/runner_workspace.go
++++ b/internal/domain/runner_workspace.go
+@@ -6,38 +6,39 @@ import (
+ )
+ 
+ const (
+-	RunnerWorkspaceOperationCheckpointStatus  = "checkpoint_status"
+-	RunnerWorkspaceOperationCheckpointExport  = "checkpoint_export"
+-	RunnerWorkspaceOperationCheckpointRead    = "checkpoint_read"
+-	RunnerWorkspaceOperationCheckpointClose   = "checkpoint_close"
+-	RunnerWorkspaceOperationCheckpointUpload  = "checkpoint_upload"
+-	RunnerWorkspaceOperationCheckpointAppend  = "checkpoint_append"
+-	RunnerWorkspaceOperationCheckpointCommit  = "checkpoint_commit"
+-	RunnerWorkspaceOperationArtifacts         = "restore_artifacts" // additive, never replaces existing files
+-	RunnerWorkspaceOperationReclaim           = "reclaim"           // service-only worker reclamation
+-	RunnerWorkspaceOperationCheckpoint        = "checkpoint"
+-	RunnerWorkspaceOperationRestore           = "restore"
+-	RunnerWorkspaceOperationPrepare           = "prepare"
+-	RunnerWorkspaceOperationPreparationStatus = "preparation_status"
+-	RunnerWorkspaceOperationPreparationRecord = "preparation_record"
+-	RunnerWorkspaceOperationTerminal          = "terminal"
+-	RunnerWorkspaceOperationWrite             = "write"
+-	RunnerWorkspaceOperationInfo              = "info"
+-	RunnerWorkspaceOperationTree              = "tree"
+-	RunnerWorkspaceOperationFile              = "file"
+-	RunnerWorkspaceOperationDiff              = "diff"
+-	RunnerWorkspaceOperationReviewDiff        = "review_diff"
+-	RunnerWorkspaceOperationSearch            = "search"
+-	RunnerWorkspaceOperationLog               = "log"
+-	RunnerWorkspaceOperationCommit            = "commit"
+-	RunnerWorkspaceOperationBrowser           = "browser"
+-	RunnerWorkspaceOperationPreviewService    = "preview_service"
+-	RunnerWorkspaceOperationCheckouts         = "checkouts"
+-	RunnerWorkspaceOperationMaintenance       = "maintenance"
+-	RunnerWorkspaceOperationRootSettings      = "workspace_root_settings"
+-	RunnerWorkspaceOperationLoginModels       = "login_models"
+-	RunnerWorkspaceOperationSSHHostKeyProbe   = "ssh_host_key_probe"
+-	RunnerWorkspaceOperationConversationCLI   = "conversation_process"
++	RunnerWorkspaceOperationCheckpointCapabilities = "checkpoint_capabilities"
++	RunnerWorkspaceOperationCheckpointStatus       = "checkpoint_status"
++	RunnerWorkspaceOperationCheckpointExport       = "checkpoint_export"
++	RunnerWorkspaceOperationCheckpointRead         = "checkpoint_read"
++	RunnerWorkspaceOperationCheckpointClose        = "checkpoint_close"
++	RunnerWorkspaceOperationCheckpointUpload       = "checkpoint_upload"
++	RunnerWorkspaceOperationCheckpointAppend       = "checkpoint_append"
++	RunnerWorkspaceOperationCheckpointCommit       = "checkpoint_commit"
++	RunnerWorkspaceOperationArtifacts              = "restore_artifacts" // additive, never replaces existing files
++	RunnerWorkspaceOperationReclaim                = "reclaim"           // service-only worker reclamation
++	RunnerWorkspaceOperationCheckpoint             = "checkpoint"
++	RunnerWorkspaceOperationRestore                = "restore"
++	RunnerWorkspaceOperationPrepare                = "prepare"
++	RunnerWorkspaceOperationPreparationStatus      = "preparation_status"
++	RunnerWorkspaceOperationPreparationRecord      = "preparation_record"
++	RunnerWorkspaceOperationTerminal               = "terminal"
++	RunnerWorkspaceOperationWrite                  = "write"
++	RunnerWorkspaceOperationInfo                   = "info"
++	RunnerWorkspaceOperationTree                   = "tree"
++	RunnerWorkspaceOperationFile                   = "file"
++	RunnerWorkspaceOperationDiff                   = "diff"
++	RunnerWorkspaceOperationReviewDiff             = "review_diff"
++	RunnerWorkspaceOperationSearch                 = "search"
++	RunnerWorkspaceOperationLog                    = "log"
++	RunnerWorkspaceOperationCommit                 = "commit"
++	RunnerWorkspaceOperationBrowser                = "browser"
++	RunnerWorkspaceOperationPreviewService         = "preview_service"
++	RunnerWorkspaceOperationCheckouts              = "checkouts"
++	RunnerWorkspaceOperationMaintenance            = "maintenance"
++	RunnerWorkspaceOperationRootSettings           = "workspace_root_settings"
++	RunnerWorkspaceOperationLoginModels            = "login_models"
++	RunnerWorkspaceOperationSSHHostKeyProbe        = "ssh_host_key_probe"
++	RunnerWorkspaceOperationConversationCLI        = "conversation_process"
+ )
+ 
+ // RunnerSSHKnownHostsWireLimit is the encoded allowance for the optional
+@@ -168,11 +169,15 @@ type WorkspaceImageBuildProgress struct {
+ }
+ 
+ type WorkspaceCheckpointTransfer struct {
+-	ID     string `json:"id,omitempty"`
+-	Size   int64  `json:"size,omitempty"`
+-	SHA256 string `json:"sha256,omitempty"`
+-	Offset int64  `json:"offset,omitempty"`
+-	Data   []byte `json:"data,omitempty"`
++	Protocol    int    `json:"protocol,omitempty"`
++	MaxArchive  int64  `json:"maxArchive,omitempty"`
++	MaxExpanded int64  `json:"maxExpanded,omitempty"`
++	MaxEntries  int    `json:"maxEntries,omitempty"`
++	ID          string `json:"id,omitempty"`
++	Size        int64  `json:"size,omitempty"`
++	SHA256      string `json:"sha256,omitempty"`
++	Offset      int64  `json:"offset,omitempty"`
++	Data        []byte `json:"data,omitempty"`
+ }
+ 
+ func (r RunnerWorkspaceRequest) IsBrowserPreview() bool {
+@@ -205,7 +210,7 @@ func IsCancelableRunnerWorkspaceOperation(op string) bool {
+ 
+ func IsWorkspaceCheckpointTransferOperation(op string) bool {
+ 	switch op {
+-	case RunnerWorkspaceOperationCheckpointExport, RunnerWorkspaceOperationCheckpointRead, RunnerWorkspaceOperationCheckpointClose, RunnerWorkspaceOperationCheckpointUpload, RunnerWorkspaceOperationCheckpointAppend, RunnerWorkspaceOperationCheckpointCommit:
++	case RunnerWorkspaceOperationCheckpointCapabilities, RunnerWorkspaceOperationCheckpointExport, RunnerWorkspaceOperationCheckpointRead, RunnerWorkspaceOperationCheckpointClose, RunnerWorkspaceOperationCheckpointUpload, RunnerWorkspaceOperationCheckpointAppend, RunnerWorkspaceOperationCheckpointCommit:
+ 		return true
+ 	}
+ 	return false
+diff --git a/internal/engine/checkpoint_policy_test.go b/internal/engine/checkpoint_policy_test.go
+new file mode 100644
+index 00000000..76714468
+--- /dev/null
++++ b/internal/engine/checkpoint_policy_test.go
+@@ -0,0 +1,39 @@
++package engine
++
++import (
++	"agentflow/internal/domain"
++	"bytes"
++	"context"
++	"encoding/json"
++	"strings"
++	"testing"
++)
++
++func TestLargeCheckpointRejectsOldRunnerWithoutFallback(t *testing.T) {
++	t.Setenv("AGENTFLOW_CHECKPOINT_MAX_TAR_BYTES", "4294967296")
++	e, id := checkpointFixture(t)
++	run, _ := e.repo.RunState(id)
++	run.ExecutionContext.ExecutionMode = domain.ExecutionModeRunner
++	run.ExecutionContext.ExecutionRunnerID = "runner"
++	calls := 0
++	e.WorkspaceCheckpointTransport = func(_ context.Context, _ domain.Run, req domain.RunnerWorkspaceRequest) (domain.RunnerWorkspaceResponse, error) {
++		calls++
++		if req.Operation != domain.RunnerWorkspaceOperationCheckpointCapabilities {
++			t.Fatal("silent fallback", req.Operation)
++		}
++		return domain.RunnerWorkspaceResponse{Status: 400, Error: "unsupported"}, nil
++	}
++	if err := e.downloadConversationCheckpoint(t.Context(), run, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "upgraded Runner") {
++		t.Fatal(err)
++	}
++	if calls != 1 {
++		t.Fatal(calls)
++	}
++	e.WorkspaceCheckpointTransport = func(_ context.Context, _ domain.Run, req domain.RunnerWorkspaceRequest) (domain.RunnerWorkspaceResponse, error) {
++		payload, _ := json.Marshal(domain.WorkspaceCheckpointTransfer{Protocol: 2, MaxArchive: 4 << 30, MaxExpanded: 4 << 30, MaxEntries: 500000})
++		return domain.RunnerWorkspaceResponse{Payload: payload}, nil
++	}
++	if p, err := e.checkpointRunnerPolicy(t.Context(), run); err != nil || p.Protocol != 2 || p.MaxExpanded != 4<<30 {
++		t.Fatal(p, err)
++	}
++}
+diff --git a/internal/engine/conversation_workspace.go b/internal/engine/conversation_workspace.go
+index 612f629b..890941c8 100644
+--- a/internal/engine/conversation_workspace.go
++++ b/internal/engine/conversation_workspace.go
+@@ -1,6 +1,7 @@
+ package engine
+ 
+ import (
++	"agentflow/internal/checkpointpolicy"
+ 	"context"
+ 	"errors"
+ 	"fmt"
+@@ -505,7 +506,11 @@ func (e *Engine) claimIdleConversationWorkspace(run domain.Run, now time.Time) (
+ 		needsSave = heldWorkspaceCheckpointNeedsSave(meta, idleSince, now)
+ 	}
+ 	if needsSave {
+-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
++		limits, policyErr := checkpointpolicy.Load()
++		if policyErr != nil {
++			return true, false, nil, policyErr
++		}
++		ctx, cancel := context.WithTimeout(context.Background(), limits.Operation)
+ 		defer cancel()
+ 		ctx = WithConversationWorkspaceToken(ctx, token, run.ID)
+ 		var previous *repo.WorkspaceCheckpoint
+diff --git a/internal/engine/conversation_workspace_save.go b/internal/engine/conversation_workspace_save.go
+index c1f5b5d8..7e07908e 100644
+--- a/internal/engine/conversation_workspace_save.go
++++ b/internal/engine/conversation_workspace_save.go
+@@ -1,6 +1,7 @@
+ package engine
+ 
+ import (
++	"agentflow/internal/checkpointpolicy"
+ 	"context"
+ 	"errors"
+ 	"os"
+@@ -27,12 +28,16 @@ func (e *Engine) saveConversationWorkspaceAfterUse(ctx context.Context, id, toke
+ // path. Compression, upload and publication run independently of the turn.
+ // Foreground use can supersede this lease, even from another API instance.
+ func (e *Engine) EndConversationWorkspaceUseAsync(ctx context.Context, id, token string) (<-chan error, error) {
++	limits, err := checkpointpolicy.Load()
++	if err != nil {
++		return nil, err
++	}
+ 	usedAt := time.Now().UTC()
+ 	saveToken, err := e.repo.HandoffWorkspaceUseToSave(id, token, usedAt)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
++	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limits.Operation)
+ 	saveCtx = WithConversationWorkspaceToken(saveCtx, saveToken, id)
+ 	e.conversationSaves.Store(saveToken, context.CancelFunc(cancel))
+ 	done := make(chan error, 1)
+diff --git a/internal/engine/workspace_checkpoint_manual.go b/internal/engine/workspace_checkpoint_manual.go
+new file mode 100644
+index 00000000..a3ae4f84
+--- /dev/null
++++ b/internal/engine/workspace_checkpoint_manual.go
+@@ -0,0 +1,41 @@
++package engine
++
++import (
++	"context"
++	"fmt"
++	"time"
++)
++
++// SaveConversationWorkspaceNow captures an idle, independently owned workspace
++// under the normal workspace lease. HTTP callers must authorize the user first.
++func (e *Engine) SaveConversationWorkspaceNow(ctx context.Context, id string) (err error) {
++	run, ok := e.repo.RunState(id)
++	if !ok {
++		return fmt.Errorf("run %q does not exist", id)
++	}
++	if !run.WorkspaceCleanedAt.IsZero() || sharesWorkspace(run) || !e.conversationWorkspaceIdle(run) || e.conversationGenerationRunning(run) {
++		return fmt.Errorf("workspace is cleaned, shared, or still active")
++	}
++	token, err := e.BeginConversationWorkspaceUse(id)
++	if err != nil {
++		return err
++	}
++	defer func() {
++		message := ""
++		if err != nil {
++			message = err.Error()
++		}
++		finishErr := e.repo.FinishWorkspaceUse(id, token, time.Now().UTC(), nil, message)
++		if err == nil {
++			err = finishErr
++		}
++	}()
++	run, ok = e.repo.RunState(id)
++	if !ok {
++		return fmt.Errorf("run %q does not exist", id)
++	}
++	if !run.WorkspaceCleanedAt.IsZero() || sharesWorkspace(run) || !e.conversationWorkspaceIdle(run) || e.conversationGenerationRunning(run) {
++		return fmt.Errorf("workspace became active or unavailable")
++	}
++	return e.saveConversationWorkspace(ctx, run, token, nil)
++}
+diff --git a/internal/engine/workspace_checkpoint_manual_test.go b/internal/engine/workspace_checkpoint_manual_test.go
+new file mode 100644
+index 00000000..700808c4
+--- /dev/null
++++ b/internal/engine/workspace_checkpoint_manual_test.go
+@@ -0,0 +1,38 @@
++package engine
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestManualCheckpointPublishesAndReleasesLease(t *testing.T) {
++	e, id := checkpointFixture(t)
++	if err := e.SaveConversationWorkspaceNow(t.Context(), id); err != nil {
++		t.Fatal(err)
++	}
++	before, ok := e.repo.WorkspaceCheckpoint(id)
++	if !ok || before.StorageObjectID == "" || before.SHA256 == "" || before.ArchiveBytes <= 0 || before.LeaseToken != "" {
++		t.Fatalf("invalid saved manifest: %+v", before)
++	}
++	if err := os.WriteFile(filepath.Join(e.RunWorkspace(id), "README.md"), []byte("updated checkpoint"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := e.SaveConversationWorkspaceNow(t.Context(), id); err != nil {
++		t.Fatal(err)
++	}
++	after, _ := e.repo.WorkspaceCheckpoint(id)
++	if after.SHA256 == before.SHA256 || after.StorageGeneration <= before.StorageGeneration {
++		t.Fatalf("checkpoint not updated: before=%+v after=%+v", before, after)
++	}
++	token, err := e.BeginConversationWorkspaceUse(id)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := e.SaveConversationWorkspaceNow(t.Context(), id); err == nil {
++		t.Fatal("concurrent user lease accepted")
++	}
++	if err := e.EndConversationWorkspaceUse(t.Context(), id, token); err != nil {
++		t.Fatal(err)
++	}
++}
+diff --git a/internal/engine/workspace_checkpoint_stream.go b/internal/engine/workspace_checkpoint_stream.go
+index d16ecfbd..50a3bcd4 100644
+--- a/internal/engine/workspace_checkpoint_stream.go
++++ b/internal/engine/workspace_checkpoint_stream.go
+@@ -1,6 +1,7 @@
+ package engine
+ 
+ import (
++	"agentflow/internal/checkpointpolicy"
+ 	"agentflow/internal/domain"
+ 	"agentflow/internal/repo"
+ 	"agentflow/internal/runtime"
+@@ -19,15 +20,34 @@ import (
+ )
+ 
+ func (e *Engine) saveConversationWorkspace(ctx context.Context, run domain.Run, token string, previous *repo.WorkspaceCheckpoint) error {
++	external := e.repo.ExternalCheckpointStorage()
++	limits, err := checkpointpolicy.LoadForStore(external)
++	if err != nil {
++		return err
++	}
++	if !external {
++		limits = limits.Legacy()
++	}
++	ctx, cancel := e.checkpointLeaseContext(ctx, run.ID, token, limits.Operation)
++	defer cancel()
+ 	file, err := e.repo.CreateWorkspaceCheckpointTempFile()
+ 	if err != nil {
+ 		return err
+ 	}
+ 	defer func() { file.Close(); os.Remove(file.Name()) }()
+ 	digest := sha256.New()
+-	var destination io.Writer = file
++	release, err := checkpointpolicy.Acquire(ctx, filepath.Dir(file.Name()), limits.Archive, limits)
++	if err != nil {
++		return err
++	}
++	defer func() {
++		if release != nil {
++			release()
++		}
++	}()
++	var destination io.Writer = checkpointpolicy.Writer(ctx, file, filepath.Dir(file.Name()), limits)
+ 	if previous != nil {
+-		destination = io.MultiWriter(file, digest)
++		destination = io.MultiWriter(destination, digest)
+ 	}
+ 	runner := e.defaultExecutionRunner(run) != ""
+ 	if runner || e.foreignWorkspaceBind(run) {
+@@ -85,6 +105,8 @@ func (e *Engine) saveConversationWorkspace(ctx context.Context, run domain.Run,
+ 	if _, err = file.Seek(0, io.SeekStart); err != nil {
+ 		return err
+ 	}
++	release()
++	release = nil
+ 	return e.repo.PublishWorkspaceCheckpointFile(ctx, run.ID, token, file)
+ }
+ 
+@@ -156,13 +178,17 @@ func (e *Engine) checkpointTransferRequest(ctx context.Context, run domain.Run,
+ 	return result, nil
+ }
+ func (e *Engine) beginCheckpointExport(ctx context.Context, run domain.Run) (domain.RunnerWorkspaceResponse, error) {
+-	response, err := e.requestWorkspaceCheckpoint(ctx, run, domain.RunnerWorkspaceRequest{RunID: run.ID, RunStatus: run.Status, WorkspaceLayout: run.ExecutionContext.RunnerWorkspaceLayout, Operation: domain.RunnerWorkspaceOperationCheckpointExport})
++	policy, err := e.checkpointRunnerPolicy(ctx, run)
++	if err != nil {
++		return domain.RunnerWorkspaceResponse{}, err
++	}
++	response, err := e.requestWorkspaceCheckpoint(ctx, run, domain.RunnerWorkspaceRequest{RunID: run.ID, RunStatus: run.Status, WorkspaceLayout: run.ExecutionContext.RunnerWorkspaceLayout, Operation: domain.RunnerWorkspaceOperationCheckpointExport, CheckpointTransfer: policy})
+ 	if err != nil {
+ 		return response, err
+ 	}
+ 	// Compatibility with runners predating chunked transfers. They can still
+ 	// save small workspaces; a large archive is never retried as a huge RPC.
+-	if response.Status == 400 || strings.Contains(response.Error, "unsupported") {
++	if (response.Status == 400 || strings.Contains(response.Error, "unsupported")) && policy == nil {
+ 		response, err = e.requestWorkspaceCheckpoint(ctx, run, domain.RunnerWorkspaceRequest{RunID: run.ID, RunStatus: run.Status, WorkspaceLayout: run.ExecutionContext.RunnerWorkspaceLayout, Operation: domain.RunnerWorkspaceOperationCheckpoint})
+ 		if err != nil {
+ 			return response, err
+@@ -171,6 +197,10 @@ func (e *Engine) beginCheckpointExport(ctx context.Context, run domain.Run) (dom
+ 	return response, nil
+ }
+ func (e *Engine) downloadConversationCheckpoint(ctx context.Context, run domain.Run, destination io.Writer) error {
++	limits, err := checkpointpolicy.LoadForStore(e.repo.ExternalCheckpointStorage())
++	if err != nil {
++		return err
++	}
+ 	response, err := e.beginCheckpointExport(ctx, run)
+ 	if err != nil {
+ 		return err
+@@ -197,6 +227,10 @@ func (e *Engine) downloadConversationCheckpoint(ctx context.Context, run domain.
+ 	if err = json.Unmarshal(response.Payload, &manifest); err != nil {
+ 		return err
+ 	}
++	if limits.Large() && (manifest.ID == "" || manifest.Protocol < 2 || manifest.MaxArchive != limits.Archive || manifest.MaxExpanded != limits.Expanded || manifest.MaxEntries != limits.Entries) {
++		e.closeCheckpointTransfer(ctx, run, manifest.ID)
++		return fmt.Errorf("Runner did not honor negotiated large checkpoint streaming policy")
++	}
+ 	if manifest.ID == "" {
+ 		var legacy struct {
+ 			Checkpoint []byte `json:"checkpoint"`
+@@ -211,7 +245,7 @@ func (e *Engine) downloadConversationCheckpoint(ctx context.Context, run domain.
+ 		return err
+ 	}
+ 	defer e.closeCheckpointTransfer(ctx, run, manifest.ID)
+-	if manifest.Size <= 0 || manifest.Size > runtime.WorkspaceCheckpointArchiveMaxBytes || len(manifest.SHA256) != 64 {
++	if manifest.Size <= 0 || manifest.Size > limits.Archive || len(manifest.SHA256) != 64 {
+ 		return fmt.Errorf("invalid checkpoint export manifest")
+ 	}
+ 	hash := sha256.New()
+@@ -303,6 +337,15 @@ func legacyCheckpointMissingPath(message string) bool {
+ }
+ 
+ func (e *Engine) restoreConversationCheckpoint(ctx context.Context, run domain.Run, root string) error {
++	limits, err := checkpointpolicy.LoadForStore(e.repo.ExternalCheckpointStorage())
++	if err != nil {
++		return err
++	}
++	if token := ConversationWorkspaceToken(ctx, run.ID); token != "" {
++		var cancel context.CancelFunc
++		ctx, cancel = e.checkpointLeaseContext(ctx, run.ID, token, limits.Restore)
++		defer cancel()
++	}
+ 	source, err := e.repo.OpenWorkspaceCheckpointArchive(run.ID)
+ 	if err != nil {
+ 		return err
+@@ -310,10 +353,14 @@ func (e *Engine) restoreConversationCheckpoint(ctx context.Context, run domain.R
+ 	defer source.Close()
+ 	sourceReader := workspaceCheckpointContextReader{ctx, source}
+ 	if root != "" {
+-		return runtime.RestoreWorkspaceCheckpointFrom(root, sourceReader)
++		return runtime.RestoreWorkspaceCheckpointFromContext(ctx, root, sourceReader)
+ 	}
+ 	meta, _ := e.repo.WorkspaceCheckpoint(run.ID)
+-	if meta.ArchiveBytes <= runtime.WorkspaceCheckpointMaxBytes {
++	policy, err := e.checkpointRunnerPolicy(ctx, run)
++	if err != nil {
++		return err
++	}
++	if meta.ArchiveBytes <= runtime.WorkspaceCheckpointMaxBytes && policy == nil {
+ 		archive, err := io.ReadAll(io.LimitReader(sourceReader, runtime.WorkspaceCheckpointMaxBytes+1))
+ 		if err != nil {
+ 			return err
+@@ -327,7 +374,11 @@ func (e *Engine) restoreConversationCheckpoint(ctx context.Context, run domain.R
+ 		}
+ 		return workspaceCheckpointResponseError(response)
+ 	}
+-	manifest, err := e.checkpointTransferRequest(ctx, run, domain.RunnerWorkspaceOperationCheckpointUpload, &domain.WorkspaceCheckpointTransfer{Size: meta.ArchiveBytes, SHA256: meta.SHA256})
++	if policy == nil {
++		policy = &domain.WorkspaceCheckpointTransfer{}
++	}
++	policy.Size, policy.SHA256 = meta.ArchiveBytes, meta.SHA256
++	manifest, err := e.checkpointTransferRequest(ctx, run, domain.RunnerWorkspaceOperationCheckpointUpload, policy)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -393,3 +444,47 @@ func (w workspaceCheckpointContextWriter) Write(data []byte) (int, error) {
+ 	}
+ 	return w.destination.Write(data)
+ }
++
++// Large policy requires an explicit end-to-end capability handshake, even when
++// a highly compressible archive would fit the legacy compressed byte limit.
++func (e *Engine) checkpointRunnerPolicy(ctx context.Context, run domain.Run) (*domain.WorkspaceCheckpointTransfer, error) {
++	l, err := checkpointpolicy.LoadForStore(e.repo.ExternalCheckpointStorage())
++	if err != nil {
++		return nil, err
++	}
++	if !l.Large() {
++		return nil, nil
++	}
++	cap, err := e.checkpointTransferRequest(ctx, run, domain.RunnerWorkspaceOperationCheckpointCapabilities, nil)
++	if err != nil {
++		return nil, fmt.Errorf("large checkpoint requires upgraded Runner: %w", err)
++	}
++	if cap.Protocol < 2 || cap.MaxArchive < l.Archive || cap.MaxExpanded < l.Expanded || cap.MaxEntries < l.Entries {
++		return nil, fmt.Errorf("Runner checkpoint capability is below configured policy")
++	}
++	return &domain.WorkspaceCheckpointTransfer{Protocol: 2, MaxArchive: l.Archive, MaxExpanded: l.Expanded, MaxEntries: l.Entries}, nil
++}
++func (e *Engine) checkpointLeaseContext(parent context.Context, id, token string, budget time.Duration) (context.Context, context.CancelFunc) {
++	ctx, cancel := context.WithTimeout(parent, budget)
++	go func() {
++		ticker := time.NewTicker(20 * time.Second)
++		defer ticker.Stop()
++		for {
++			select {
++			case <-ctx.Done():
++				return
++			case <-ticker.C:
++				meta, ok := e.repo.WorkspaceCheckpoint(id)
++				if !ok || meta.LeaseToken != token || meta.LeaseUntil == nil || !meta.LeaseUntil.After(time.Now().UTC()) {
++					cancel()
++					return
++				}
++				if err := e.repo.RenewWorkspaceUse(id, token, time.Now().UTC()); err != nil {
++					cancel()
++					return
++				}
++			}
++		}
++	}()
++	return ctx, cancel
++}
+diff --git a/internal/engine/workspace_restore.go b/internal/engine/workspace_restore.go
+index a23203b8..66072c6e 100644
+--- a/internal/engine/workspace_restore.go
++++ b/internal/engine/workspace_restore.go
+@@ -1,6 +1,7 @@
+ package engine
+ 
+ import (
++	"agentflow/internal/checkpointpolicy"
+ 	"context"
+ 	"errors"
+ 	"fmt"
+@@ -76,9 +77,14 @@ func (e *Engine) StartWorkspaceRestore(id string) (domain.WorkspaceRestoreStatus
+ }
+ 
+ func (e *Engine) restoreWorkspaceInBackground(id, token string) {
+-	// Workspace-use leases last 15 minutes. Keep the whole operation bounded
+-	// below that TTL, including retries while an older Runner RPC finishes.
+-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
++	// Long restores renew their workspace lease while retaining a finite total
++	// budget, including retries while an older Runner RPC finishes.
++	limits, policyErr := checkpointpolicy.Load()
++	if policyErr != nil {
++		_ = e.repo.FinishWorkspaceRestore(id, token, time.Now().UTC(), policyErr.Error())
++		return
++	}
++	ctx, cancel := e.checkpointLeaseContext(context.Background(), id, token, limits.Restore)
+ 	defer cancel()
+ 	ctx = WithConversationWorkspaceToken(ctx, token, id)
+ 	var err error
+diff --git a/internal/httpapi/server.go b/internal/httpapi/server.go
+index a88dce64..3a8ab401 100644
+--- a/internal/httpapi/server.go
++++ b/internal/httpapi/server.go
+@@ -631,6 +631,7 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
+ 	g.POST("/api/runs/:id/workspace/takeover", api.runs.workspaceTakeover)
+ 	g.POST("/api/runs/:id/workspace/release", api.runs.workspaceRelease)
+ 	g.POST("/api/runs/:id/workspace/restore", api.runs.workspaceRestore)
++	g.POST("/api/runs/:id/workspace/checkpoint", api.runs.workspaceCheckpoint)
+ 	g.GET("/api/runs/:id/workspace/restore", api.runs.workspaceRestoreStatus)
+ 	g.GET("/api/runs/:id/workspace/preparation", api.runs.workspacePreparation)
+ 	g.POST("/api/runs/:id/workspace/preparation", api.runs.workspacePreparation)
+diff --git a/internal/httpapi/workspace_checkpoint.go b/internal/httpapi/workspace_checkpoint.go
+new file mode 100644
+index 00000000..2e642357
+--- /dev/null
++++ b/internal/httpapi/workspace_checkpoint.go
+@@ -0,0 +1,37 @@
++package httpapi
++
++import (
++	"net/http"
++
++	"github.com/gin-gonic/gin"
++)
++
++func (h *runsHandlers) workspaceCheckpoint(c *gin.Context) {
++	run, ok := h.repo.RunState(c.Param("id"))
++	if !ok {
++		c.JSON(http.StatusNotFound, gin.H{"error": "运行不存在"})
++		return
++	}
++	user, allowed := h.projectRunUser(c, run.ExecutionContext.ProjectID)
++	if !allowed {
++		return
++	}
++	if !h.workspaceEditAllowed(c.Request, run, user) {
++		c.JSON(http.StatusForbidden, gin.H{"error": "无工作区写权限"})
++		return
++	}
++	if !run.WorkspaceCleanedAt.IsZero() {
++		c.JSON(http.StatusGone, gin.H{"error": "工作区已清理"})
++		return
++	}
++	if run.Status == "running" || run.Status == "queued" || run.Status == "pending" {
++		c.JSON(http.StatusConflict, gin.H{"error": "运行仍在执行，不能手动保存工作区"})
++		return
++	}
++	if err := h.engine.SaveConversationWorkspaceNow(c.Request.Context(), run.ID); err != nil {
++		c.JSON(http.StatusConflict, gin.H{"runID": run.ID, "status": "failed", "error": err.Error()})
++		return
++	}
++	meta, _ := h.engine.ConversationWorkspaceStatus(run.ID)
++	c.JSON(http.StatusOK, gin.H{"runID": run.ID, "status": "saved", "storage_object_id": meta.StorageObjectID, "generation": meta.StorageGeneration, "sha256": meta.SHA256, "bytes": meta.ArchiveBytes})
++}
+diff --git a/internal/httpapi/workspace_checkpoint_test.go b/internal/httpapi/workspace_checkpoint_test.go
+new file mode 100644
+index 00000000..b6dfb9be
+--- /dev/null
++++ b/internal/httpapi/workspace_checkpoint_test.go
+@@ -0,0 +1,58 @@
++package httpapi
++
++import (
++	"agentflow/internal/domain"
++	"bytes"
++	"github.com/gin-gonic/gin"
++	"net/http"
++	"testing"
++	"time"
++)
++
++func TestManualCheckpointRejectsUnsafeRequests(t *testing.T) {
++	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "true")
++	h, owner := workbenchFixture(t)
++	if err := h.repo.PutUser(domain.User{LoginName: "checkpoint-viewer"}); err != nil {
++		t.Fatal(err)
++	}
++	viewer, _ := h.repo.UserByLoginName("checkpoint-viewer")
++	project, _ := h.repo.Project("workbench")
++	project.Members = []domain.ProjectMember{{UserID: viewer.ID, Role: "viewer"}}
++	if err := h.repo.PutProject(project); err != nil {
++		t.Fatal(err)
++	}
++	for _, tc := range []struct {
++		name, status string
++		cleaned      bool
++		user         domain.User
++		want         int
++	}{
++		{"viewer", "waiting", false, viewer, http.StatusForbidden},
++		{"running", "running", false, owner, http.StatusConflict},
++		{"queued", "queued", false, owner, http.StatusConflict},
++		{"pending", "pending", false, owner, http.StatusConflict},
++		{"cleaned", "waiting", true, owner, http.StatusGone},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			run := domain.Run{ID: "manual-" + tc.name, Status: tc.status, ExecutionContext: domain.TelemetryContext{ProjectID: project.ID}}
++			if tc.cleaned {
++				run.WorkspaceCleanedAt = time.Now()
++			}
++			if err := h.repo.PutRun(run); err != nil {
++				t.Fatal(err)
++			}
++			c, w := workbenchContext(tc.user, http.MethodPost, "/", bytes.NewBuffer(nil))
++			c.Params = gin.Params{{Key: "id", Value: run.ID}}
++			(&runsHandlers{deps: h.deps}).workspaceCheckpoint(c)
++			if w.Code != tc.want {
++				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
++			}
++		})
++	}
++	c, w := workbenchContext(owner, http.MethodPost, "/", bytes.NewBuffer(nil))
++	c.Params = gin.Params{{Key: "id", Value: "missing"}}
++	(&runsHandlers{deps: h.deps}).workspaceCheckpoint(c)
++	if w.Code != http.StatusNotFound {
++		t.Fatal(w.Code, w.Body.String())
++	}
++}
+diff --git a/internal/repo/storage_directory.go b/internal/repo/storage_directory.go
+index 93d45b10..95878046 100644
+--- a/internal/repo/storage_directory.go
++++ b/internal/repo/storage_directory.go
+@@ -258,6 +258,18 @@ func (r *RunsRepo) openStorageRoot() (*os.Root, error) {
+ 	return root, nil
+ }
+ 
++// ExternalCheckpointStorage reports whether the configured checkpoint target
++// is still the registered, identity-checked file store. It deliberately opens
++// and validates the marker on every decision so a removed or replaced mount
++// falls back to the legacy SQL contract.
++func (r *RunsRepo) ExternalCheckpointStorage() bool {
++	root, err := r.openStorageRoot()
++	if err != nil {
++		return false
++	}
++	return root.Close() == nil
++}
++
+ func syncStorageDirectory(root *os.Root) error {
+ 	f, err := root.Open(".")
+ 	if err != nil {
+diff --git a/internal/repo/workspace_checkpoint_chunks.go b/internal/repo/workspace_checkpoint_chunks.go
+index daee6185..ec16c6af 100644
+--- a/internal/repo/workspace_checkpoint_chunks.go
++++ b/internal/repo/workspace_checkpoint_chunks.go
+@@ -1,6 +1,7 @@
+ package repo
+ 
+ import (
++	"agentflow/internal/checkpointpolicy"
+ 	"bytes"
+ 	"context"
+ 	"crypto/sha256"
+@@ -35,6 +36,10 @@ func (r *RunsRepo) OpenWorkspaceCheckpointArchive(runID string) (io.ReadCloser,
+ 	return r.pinStorageRead(context.Background(), runID, func() (io.ReadCloser, error) { return r.openWorkspaceCheckpointArchive(runID) })
+ }
+ func (r *RunsRepo) openWorkspaceCheckpointArchive(runID string) (io.ReadCloser, error) {
++	limits, err := checkpointpolicy.Load()
++	if err != nil {
++		return nil, err
++	}
+ 	var item WorkspaceCheckpoint
+ 	if err := r.DB.Omit("archive").Where("run_id = ?", runID).Take(&item).Error; err != nil {
+ 		return nil, err
+@@ -46,6 +51,13 @@ func (r *RunsRepo) openWorkspaceCheckpointArchive(runID string) (io.ReadCloser,
+ 		return r.openWorkspaceCheckpointFile(item)
+ 	}
+ 	if item.ArchiveID == "" {
++		var physical struct{ Size int64 }
++		if err := r.DB.Model(&WorkspaceCheckpoint{}).Select("LENGTH(archive) AS size").Where("run_id = ?", runID).Take(&physical).Error; err != nil {
++			return nil, err
++		}
++		if physical.Size > min(limits.Archive, checkpointpolicy.LegacyArchive) {
++			return nil, fmt.Errorf("legacy inline checkpoint exceeds read budget")
++		}
+ 		if err := r.DB.Select("archive").Where("run_id = ?", runID).Take(&item).Error; err != nil {
+ 			return nil, err
+ 		}
+@@ -58,7 +70,7 @@ func (r *RunsRepo) openWorkspaceCheckpointArchive(runID string) (io.ReadCloser,
+ 		}
+ 		return io.NopCloser(bytes.NewReader(item.Archive)), nil
+ 	}
+-	if item.ArchiveBytes <= 0 || item.ArchiveBytes > workspaceCheckpointArchiveBytes || item.ArchiveChunks != int((item.ArchiveBytes+workspaceCheckpointChunkBytes-1)/workspaceCheckpointChunkBytes) || len(item.SHA256) != 64 {
++	if item.ArchiveBytes <= 0 || item.ArchiveBytes > min(limits.Archive, checkpointpolicy.LegacyArchive) || item.ArchiveChunks != int((item.ArchiveBytes+workspaceCheckpointChunkBytes-1)/workspaceCheckpointChunkBytes) || len(item.SHA256) != 64 {
+ 		return nil, fmt.Errorf("工作区快照校验失败：invalid manifest")
+ 	}
+ 	reader := &workspaceCheckpointReader{repo: r, manifest: item, hash: sha256.New()}
+diff --git a/internal/repo/workspace_checkpoint_files.go b/internal/repo/workspace_checkpoint_files.go
+index f46fa5b7..2e7f6b79 100644
+--- a/internal/repo/workspace_checkpoint_files.go
++++ b/internal/repo/workspace_checkpoint_files.go
+@@ -3,6 +3,7 @@ package repo
+ // File publication follows Tencent/LoopForge PR #1817, narrowed to immutable
+ // writes and legacy SQL reads. No migration, retirement or garbage collection.
+ import (
++	"agentflow/internal/checkpointpolicy"
+ 	"bytes"
+ 	"context"
+ 	"crypto/sha256"
+@@ -75,7 +76,15 @@ func (r *RunsRepo) saveWorkspaceCheckpointFile(ctx context.Context, runID, token
+ 	if before.LeaseToken != token || token == "" || before.LeaseUntil == nil || !before.LeaseUntil.After(time.Now().UTC()) {
+ 		return ErrWorkspaceInUse
+ 	}
+-	object, err := r.stageStorageObject(ctx, "checkpoint", runID, source, workspaceCheckpointArchiveBytes, false)
++	external := r.ExternalCheckpointStorage()
++	limits, err := checkpointpolicy.LoadForStore(external)
++	if err != nil {
++		return err
++	}
++	if !external {
++		limits = limits.Legacy()
++	}
++	object, err := r.stageStorageObject(ctx, "checkpoint", runID, source, limits.Archive, false)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -155,8 +164,17 @@ func (r *RunsRepo) stageStorageObject(ctx context.Context, kind, owner string, s
+ 		return object, err
+ 	}
+ 	defer func() { f.Close(); root.Remove(name) }()
++	limits, err := checkpointpolicy.LoadForStore(r.ExternalCheckpointStorage())
++	if err != nil {
++		return object, err
++	}
++	release, err := checkpointpolicy.Acquire(ctx, r.checkpointDir, limit, limits)
++	if err != nil {
++		return object, err
++	}
++	defer release()
+ 	sum := sha256.New()
+-	size, err := io.Copy(io.MultiWriter(f, sum), io.LimitReader(checkpointFileContextReader{ctx, source}, limit+1))
++	size, err := io.Copy(io.MultiWriter(checkpointpolicy.Writer(ctx, f, r.checkpointDir, limits), sum), io.LimitReader(checkpointFileContextReader{ctx, source}, limit+1))
+ 	if err != nil {
+ 		return object, err
+ 	}
+@@ -221,7 +239,11 @@ func publishStorageMetadata(tx *gorm.DB, id string) error {
+ }
+ 
+ func (r *RunsRepo) openWorkspaceCheckpointFile(item WorkspaceCheckpoint) (io.ReadCloser, error) {
+-	if !isStoredFileID(item.StorageObjectID, workspaceCheckpointFilePrefix) || item.ArchiveBytes <= 0 || item.ArchiveBytes > workspaceCheckpointArchiveBytes {
++	limits, err := checkpointpolicy.LoadForStore(r.ExternalCheckpointStorage())
++	if err != nil {
++		return nil, err
++	}
++	if !isStoredFileID(item.StorageObjectID, workspaceCheckpointFilePrefix) || item.ArchiveBytes <= 0 || item.ArchiveBytes > limits.Archive {
+ 		return nil, fmt.Errorf("工作区快照校验失败：invalid external checkpoint manifest")
+ 	}
+ 	source, err := r.openStorageObject(item.StorageObjectID, "checkpoint", item.ArchiveBytes, item.SHA256)
+diff --git a/internal/repo/workspace_checkpoint_files_test.go b/internal/repo/workspace_checkpoint_files_test.go
+index 2080b11a..007ed1a3 100644
+--- a/internal/repo/workspace_checkpoint_files_test.go
++++ b/internal/repo/workspace_checkpoint_files_test.go
+@@ -235,8 +235,11 @@ func TestExternalWritesRefuseMissingStoreAndPreserveManifest(t *testing.T) {
+ 
+ func TestExternalPublicationRejectsGenerationChangeDuringCopy(t *testing.T) {
+ 	s, id, token := externalTestRun(t)
++	if err := s.SaveWorkspaceCheckpoint(id, token, time.Now().UTC(), []byte("prior generation")); err != nil {
++		t.Fatal(err)
++	}
+ 	reader := &storageCallbackReader{Reader: strings.NewReader("stale bytes"), callback: func() {
+-		if err := s.SaveWorkspaceCheckpoint(id, token, time.Now().UTC(), []byte("new generation")); err != nil {
++		if err := s.DB.Model(&WorkspaceCheckpoint{}).Where("run_id = ?", id).Update("storage_generation", gorm.Expr("storage_generation + 1")).Error; err != nil {
+ 			t.Fatal(err)
+ 		}
+ 	}}
+@@ -244,7 +247,7 @@ func TestExternalPublicationRejectsGenerationChangeDuringCopy(t *testing.T) {
+ 		t.Fatal("stale capture published", err)
+ 	}
+ 	got, err := s.WorkspaceCheckpointArchive(id)
+-	if err != nil || string(got) != "new generation" {
++	if err != nil || string(got) != "prior generation" {
+ 		t.Fatal(string(got), err)
+ 	}
+ }
+diff --git a/internal/repo/workspace_checkpoints.go b/internal/repo/workspace_checkpoints.go
+index eaea32ac..6b4be2b8 100644
+--- a/internal/repo/workspace_checkpoints.go
++++ b/internal/repo/workspace_checkpoints.go
+@@ -75,7 +75,14 @@ func (r *RunsRepo) WorkspaceCheckpointArchive(runID string) ([]byte, error) {
+ 		return nil, err
+ 	}
+ 	defer source.Close()
+-	return io.ReadAll(source)
++	body, err := io.ReadAll(io.LimitReader(source, workspaceCheckpointArchiveBytes+1))
++	if err != nil {
++		return nil, err
++	}
++	if len(body) > workspaceCheckpointArchiveBytes {
++		return nil, fmt.Errorf("checkpoint exceeds buffered read budget; use OpenWorkspaceCheckpointArchive")
++	}
++	return body, nil
+ }
+ func (r *RunsRepo) BeginWorkspaceUse(runID string, now time.Time) (string, error) {
+ 	token, _, err := r.BeginWorkspaceUsePreemptingSave(runID, now)
+@@ -216,6 +223,9 @@ func (r *RunsRepo) RenewWorkspaceUse(runID, token string, now time.Time) error {
+ 			}
+ 			return err
+ 		}
++		if checkpoint.LeaseUntil == nil || !checkpoint.LeaseUntil.After(now) {
++			return ErrWorkspaceInUse
++		}
+ 		// The row is locked through the run and was just read with this token;
+ 		// an unchanged lease_until (same-millisecond renewal) is still a renewal.
+ 		until := now.Add(workspaceUseTerm)
+diff --git a/internal/repo/workspace_checkpoints_test.go b/internal/repo/workspace_checkpoints_test.go
+index 76895668..945a00de 100644
+--- a/internal/repo/workspace_checkpoints_test.go
++++ b/internal/repo/workspace_checkpoints_test.go
+@@ -3,6 +3,7 @@ package repo
+ import (
+ 	"agentflow/internal/domain"
+ 	"encoding/json"
++	"errors"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+@@ -225,8 +226,10 @@ func TestWorkspaceCheckpointLeaseCASAndDurableIdleDeadline(t *testing.T) {
+ 	if claimed, err := s.ClaimCheckpointWorkspaceCleanup(r.ID, token, r.Revision, now.Add(time.Minute)); err != nil || claimed {
+ 		t.Fatal("recent activity reclaimed", err)
+ 	}
+-	if err = s.RenewWorkspaceUse(r.ID, token, now.Add(time.Hour)); err != nil {
+-		t.Fatal(err)
++	for elapsed := 2 * time.Minute; elapsed <= time.Hour; elapsed += 2 * time.Minute {
++		if err = s.RenewWorkspaceUse(r.ID, token, now.Add(elapsed)); err != nil {
++			t.Fatal(err)
++		}
+ 	}
+ 	if claimed, err := s.ClaimCheckpointWorkspaceCleanup(r.ID, token, r.Revision, now.Add(time.Hour)); err != nil || !claimed {
+ 		t.Fatal("saved idle files not reclaimed", err)
+@@ -292,3 +295,11 @@ func TestWorkspaceCheckpointDetectsCorruptArchiveAndPreservesLastGoodSave(t *tes
+ 		t.Fatal("corrupt archive accepted")
+ 	}
+ }
++
++func TestWorkspaceCheckpointRenewDoesNotReviveExpiredLease(t *testing.T) {
++	s, id, token := externalTestRun(t)
++	s.DB.Model(&WorkspaceCheckpoint{}).Where("run_id = ?", id).Update("lease_until", time.Now().UTC().Add(-time.Second))
++	if err := s.RenewWorkspaceUse(id, token, time.Now().UTC()); !errors.Is(err, ErrWorkspaceInUse) {
++		t.Fatal("expired lease revived", err)
++	}
++}
+diff --git a/internal/runtime/checkpoint_large_integration_test.go b/internal/runtime/checkpoint_large_integration_test.go
+new file mode 100644
+index 00000000..8a67f0e5
+--- /dev/null
++++ b/internal/runtime/checkpoint_large_integration_test.go
+@@ -0,0 +1,98 @@
++package runtime
++
++import (
++	"agentflow/internal/checkpointpolicy"
++	"crypto/rand"
++	"crypto/sha256"
++	"io"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++// Explicit opt-in: uses several GiB of disk and substantial sequential I/O.
++// Run with TMPDIR on a dedicated test filesystem, never on a production store.
++func TestLargeCheckpointOptInRoundTrip(t *testing.T) {
++	if os.Getenv("AGENTFLOW_TEST_LARGE_CHECKPOINT") != "1" {
++		t.Skip("set AGENTFLOW_TEST_LARGE_CHECKPOINT=1 on a scratch filesystem")
++	}
++	t.Setenv("AGENTFLOW_CHECKPOINT_MAX_COMPRESSED_BYTES", "1073741824")
++	t.Setenv("AGENTFLOW_CHECKPOINT_MAX_TAR_BYTES", "3221225472")
++	t.Setenv("AGENTFLOW_CHECKPOINT_STORE_MAX_BYTES", "17179869184")
++	for _, tc := range []struct {
++		name   string
++		size   int64
++		random bool
++	}{{"compressed-above-512MiB", 513 << 20, true}, {"expanded-above-2GiB", (2 << 30) + (1 << 20), false}} {
++		t.Run(tc.name, func(t *testing.T) {
++			base := t.TempDir()
++			root := filepath.Join(base, "source")
++			if err := os.Mkdir(root, 0700); err != nil {
++				t.Fatal(err)
++			}
++			f, err := os.Create(filepath.Join(root, "payload"))
++			if err != nil {
++				t.Fatal(err)
++			}
++			if tc.random {
++				_, err = io.CopyN(f, rand.Reader, tc.size)
++			} else {
++				err = f.Truncate(tc.size)
++			}
++			if err != nil {
++				f.Close()
++				t.Fatal(err)
++			}
++			if err = f.Close(); err != nil {
++				t.Fatal(err)
++			}
++			archive, err := os.Create(filepath.Join(base, "snapshot.tar.gz"))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer archive.Close()
++			if err = CreateWorkspaceCheckpointToContext(t.Context(), root, archive); err != nil {
++				t.Fatal(err)
++			}
++			stat, err := archive.Stat()
++			if err != nil {
++				t.Fatal(err)
++			}
++			if tc.random && stat.Size() <= checkpointpolicy.LegacyArchive {
++				t.Fatal("test did not exceed compressed legacy limit")
++			}
++			if _, err = archive.Seek(0, io.SeekStart); err != nil {
++				t.Fatal(err)
++			}
++			if err = ValidateWorkspaceCheckpointFrom(archive); err != nil {
++				t.Fatal(err)
++			}
++			if _, err = archive.Seek(0, io.SeekStart); err != nil {
++				t.Fatal(err)
++			}
++			dest := filepath.Join(base, "restored")
++			if err = RestoreWorkspaceCheckpointFrom(dest, archive); err != nil {
++				t.Fatal(err)
++			}
++			digest := func(path string) [32]byte {
++				file, e := os.Open(path)
++				if e != nil {
++					t.Fatal(e)
++				}
++				defer file.Close()
++				h := sha256.New()
++				n, e := io.Copy(h, file)
++				if e != nil || n != tc.size {
++					t.Fatal(n, e)
++				}
++				var out [32]byte
++				copy(out[:], h.Sum(nil))
++				return out
++			}
++			if digest(filepath.Join(root, "payload")) != digest(filepath.Join(dest, "payload")) {
++				t.Fatal("restored content differs")
++			}
++			t.Logf("archive=%d bytes expanded payload=%d bytes", stat.Size(), tc.size)
++		})
++	}
++}
+diff --git a/internal/runtime/checkpoint_policy_test.go b/internal/runtime/checkpoint_policy_test.go
+new file mode 100644
+index 00000000..d2675800
+--- /dev/null
++++ b/internal/runtime/checkpoint_policy_test.go
+@@ -0,0 +1,67 @@
++package runtime
++
++import (
++	"agentflow/internal/checkpointpolicy"
++	"agentflow/internal/domain"
++	"bytes"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func TestCheckpointConfiguredStreamingBudgets(t *testing.T) {
++	root := t.TempDir()
++	os.WriteFile(filepath.Join(root, "file"), bytes.Repeat([]byte("x"), 8192), 0600)
++	l, _ := checkpointpolicy.Load()
++	l.Expanded = 2048
++	var b bytes.Buffer
++	if e := createWorkspaceCheckpointWithLimits(t.Context(), root, &b, l); e == nil {
++		t.Fatal("expanded budget ignored")
++	}
++	l.Expanded = 16384
++	b.Reset()
++	if e := createWorkspaceCheckpointWithLimits(t.Context(), root, &b, l); e != nil {
++		t.Fatal(e)
++	}
++	t.Setenv("AGENTFLOW_CHECKPOINT_MAX_TAR_BYTES", "2048")
++	if e := ValidateWorkspaceCheckpointFrom(bytes.NewReader(b.Bytes())); e == nil {
++		t.Fatal("validator budget ignored")
++	}
++	if e := RestoreWorkspaceCheckpointFrom(filepath.Join(t.TempDir(), "out"), bytes.NewReader(b.Bytes())); e == nil {
++		t.Fatal("restore budget ignored")
++	}
++}
++func TestCheckpointRunnerCapabilityAndNegotiation(t *testing.T) {
++	t.Setenv("AGENTFLOW_CHECKPOINT_SCRATCH_DIR", filepath.Join(t.TempDir(), "scratch"))
++	t.Setenv("AGENTFLOW_CHECKPOINT_MAX_COMPRESSED_BYTES", "1073741824")
++	t.Setenv("AGENTFLOW_CHECKPOINT_MAX_TAR_BYTES", "4294967296")
++	var transfers CheckpointTransfers
++	defer transfers.Close()
++	root := t.TempDir()
++	response := transfers.Handle(t.Context(), root, domain.RunnerWorkspaceRequest{Operation: domain.RunnerWorkspaceOperationCheckpointCapabilities})
++	var cap domain.WorkspaceCheckpointTransfer
++	if e := json.Unmarshal(response.Payload, &cap); e != nil || cap.Protocol != 2 || cap.MaxExpanded != 4<<30 {
++		t.Fatal(response, e)
++	}
++	cap.MaxArchive++
++	response = transfers.Handle(t.Context(), root, domain.RunnerWorkspaceRequest{RunID: "test", Operation: domain.RunnerWorkspaceOperationCheckpointExport, CheckpointTransfer: &cap})
++	if response.Error == "" {
++		t.Fatal("unsupported policy accepted")
++	}
++	response = transfers.Handle(t.Context(), root, domain.RunnerWorkspaceRequest{RunID: "test", Operation: domain.RunnerWorkspaceOperationCheckpointExport})
++	if response.Error != "" {
++		t.Fatal(response.Error)
++	}
++	if e := json.Unmarshal(response.Payload, &cap); e != nil || cap.MaxArchive != checkpointpolicy.LegacyArchive || cap.MaxExpanded != checkpointpolicy.LegacyExpanded {
++		t.Fatal(cap, e)
++	}
++	response = transfers.Handle(t.Context(), root, domain.RunnerWorkspaceRequest{RunID: "test", Operation: domain.RunnerWorkspaceOperationCheckpointUpload, CheckpointTransfer: &domain.WorkspaceCheckpointTransfer{Size: checkpointpolicy.LegacyArchive + 1, SHA256: strings.Repeat("0", 64)}})
++	if response.Error == "" {
++		t.Fatal("legacy upload accepted oversized object")
++	}
++	if WorkspaceCheckpointChunkBytes != 4<<20 || WorkspaceCheckpointMaxBytes != 12<<20 {
++		t.Fatal("RPC limits changed")
++	}
++}
+diff --git a/internal/runtime/workspace_checkpoint.go b/internal/runtime/workspace_checkpoint.go
+index a7f4dadf..c3567142 100644
+--- a/internal/runtime/workspace_checkpoint.go
++++ b/internal/runtime/workspace_checkpoint.go
+@@ -1,6 +1,7 @@
+ package runtime
+ 
+ import (
++	"agentflow/internal/checkpointpolicy"
+ 	"archive/tar"
+ 	"bytes"
+ 	"compress/gzip"
+@@ -102,7 +103,14 @@ func CreateWorkspaceCheckpoint(root string) ([]byte, error) {
+ 
+ func CreateWorkspaceCheckpointContext(ctx context.Context, root string) ([]byte, error) {
+ 	var buffer bytes.Buffer
+-	err := CreateWorkspaceCheckpointToContext(ctx, root, &checkpointBoundedWriter{writer: &buffer, left: WorkspaceCheckpointMaxBytes, stage: "inline RPC"})
++	limits, err := checkpointpolicy.LoadForStore(true)
++	if err != nil {
++		return nil, err
++	}
++	limits.Archive = min(limits.Archive, checkpointpolicy.LegacyArchive)
++	limits.Expanded = min(limits.Expanded, checkpointpolicy.LegacyExpanded)
++	limits.Entries = min(limits.Entries, 100000)
++	err = createWorkspaceCheckpointWithLimits(ctx, root, &checkpointBoundedWriter{writer: &buffer, left: WorkspaceCheckpointMaxBytes, stage: "inline RPC"}, limits)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -114,6 +122,13 @@ func CreateWorkspaceCheckpointTo(root string, destination io.Writer) error {
+ }
+ 
+ func CreateWorkspaceCheckpointToContext(ctx context.Context, root string, destination io.Writer) error {
++	limits, err := checkpointpolicy.LoadForStore(true)
++	if err != nil {
++		return err
++	}
++	return createWorkspaceCheckpointWithLimits(ctx, root, destination, limits)
++}
++func createWorkspaceCheckpointWithLimits(ctx context.Context, root string, destination io.Writer, limits checkpointpolicy.Limits) error {
+ 	if ctx == nil {
+ 		ctx = context.Background()
+ 	}
+@@ -129,11 +144,11 @@ func CreateWorkspaceCheckpointToContext(ctx context.Context, root string, destin
+ 		return err
+ 	}
+ 	defer base.Close()
+-	zipped, err := gzip.NewWriterLevel(&checkpointBoundedWriter{writer: destination, left: WorkspaceCheckpointArchiveMaxBytes, stage: "compressed archive"}, gzip.BestSpeed)
++	zipped, err := gzip.NewWriterLevel(&checkpointBoundedWriter{writer: destination, left: limits.Archive, stage: "compressed archive"}, gzip.BestSpeed)
+ 	if err != nil {
+ 		return err
+ 	}
+-	writer := tar.NewWriter(&checkpointBoundedWriter{writer: zipped, left: workspaceCheckpointExpandedMax, stage: "expanded tar"})
++	writer := tar.NewWriter(&checkpointBoundedWriter{writer: zipped, left: limits.Expanded, stage: "expanded tar"})
+ 	var expanded int64
+ 	entries := 0
+ 	var largest []CheckpointFileSize
+@@ -203,12 +218,12 @@ func CreateWorkspaceCheckpointToContext(ctx context.Context, root string, destin
+ 		}
+ 		largest = recordCheckpointFile(largest, path, header.Size)
+ 		entries++
+-		if entries > 100000 {
+-			return checkpointLimit("archive entries", 100000, int64(entries), "entries")
++		if entries > limits.Entries {
++			return checkpointLimit("archive entries", int64(limits.Entries), int64(entries), "entries")
+ 		}
+ 		expanded += header.Size
+-		if expanded > workspaceCheckpointExpandedMax {
+-			return checkpointLimit("expanded tar", workspaceCheckpointExpandedMax, expanded, "bytes")
++		if expanded > limits.Expanded {
++			return checkpointLimit("expanded tar", limits.Expanded, expanded, "bytes")
+ 		}
+ 		if err = writer.WriteHeader(header); err != nil {
+ 			return err
+@@ -496,10 +511,31 @@ func RestoreWorkspaceCheckpoint(root string, content []byte) error {
+ 	if len(content) == 0 {
+ 		return fmt.Errorf("invalid workspace checkpoint size")
+ 	}
+-	return RestoreWorkspaceCheckpointFrom(root, bytes.NewReader(content))
++	limits, err := checkpointpolicy.LoadForStore(true)
++	if err != nil {
++		return err
++	}
++	limits.Archive = min(limits.Archive, checkpointpolicy.LegacyArchive)
++	limits.Expanded = min(limits.Expanded, checkpointpolicy.LegacyExpanded)
++	limits.Entries = min(limits.Entries, 100000)
++	return restoreWorkspaceCheckpointWithLimits(context.Background(), root, bytes.NewReader(content), limits)
+ }
+ 
+ func RestoreWorkspaceCheckpointFrom(root string, source io.Reader) error {
++	limits, err := checkpointpolicy.LoadForStore(true)
++	if err != nil {
++		return err
++	}
++	return restoreWorkspaceCheckpointWithLimits(context.Background(), root, source, limits)
++}
++func RestoreWorkspaceCheckpointFromContext(ctx context.Context, root string, source io.Reader) error {
++	limits, err := checkpointpolicy.LoadForStore(true)
++	if err != nil {
++		return err
++	}
++	return restoreWorkspaceCheckpointWithLimits(ctx, root, source, limits)
++}
++func restoreWorkspaceCheckpointWithLimits(ctx context.Context, root string, source io.Reader, limits checkpointpolicy.Limits) error {
+ 	root = filepath.Clean(root)
+ 	if _, err := ensureReplaceableWorkspaceTarget(root); err != nil {
+ 		return err
+@@ -517,7 +553,12 @@ func RestoreWorkspaceCheckpointFrom(root string, source io.Reader) error {
+ 		return err
+ 	}
+ 	defer base.Close()
+-	directories, err := unpackWorkspaceCheckpoint(base, source)
++	release, err := checkpointpolicy.Acquire(ctx, filepath.Dir(root), limits.Expanded, limits)
++	if err != nil {
++		return err
++	}
++	defer release()
++	directories, err := unpackWorkspaceCheckpoint(base, checkpointContextReader{ctx, source}, limits)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -538,6 +579,9 @@ func RestoreWorkspaceCheckpointFrom(root string, source io.Reader) error {
+ 		}
+ 		applied++
+ 	}
++	if err := ctx.Err(); err != nil {
++		return err
++	}
+ 	if err := replaceRestoredWorkspace(stage, root); err != nil {
+ 		return err
+ 	}
+@@ -550,18 +594,23 @@ type checkpointDirectory struct {
+ 	mode fs.FileMode
+ }
+ 
+-func unpackWorkspaceCheckpoint(base *os.Root, source io.Reader) ([]checkpointDirectory, error) {
+-	compressed := &io.LimitedReader{R: source, N: WorkspaceCheckpointArchiveMaxBytes + 1}
++func unpackWorkspaceCheckpoint(base *os.Root, source io.Reader, limits checkpointpolicy.Limits) ([]checkpointDirectory, error) {
++	compressed := &io.LimitedReader{R: source, N: limits.Archive + 1}
+ 	zipped, err := gzip.NewReader(compressed)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	defer zipped.Close()
+-	limited := &io.LimitedReader{R: zipped, N: workspaceCheckpointExpandedMax + 1}
++	limited := &io.LimitedReader{R: zipped, N: limits.Expanded + 1}
+ 	reader := tar.NewReader(limited)
+ 	var expanded int64
+ 	var directories []checkpointDirectory
+ 	seen := map[string]bool{}
++	entryTypes := map[string]byte{}
++	var meter *checkpointpolicy.Meter
++	if base != nil {
++		meter = checkpointpolicy.NewMeter(context.Background(), filepath.Dir(base.Name()), limits)
++	}
+ 	for {
+ 		header, err := reader.Next()
+ 		if err == io.EOF {
+@@ -577,18 +626,40 @@ func unpackWorkspaceCheckpoint(base *os.Root, source io.Reader) ([]checkpointDir
+ 		if checkpointRestoreExcluded(path) || seen[path] {
+ 			return nil, fmt.Errorf("invalid checkpoint entry: %s", path)
+ 		}
+-		if len(seen) >= 100000 {
+-			return nil, checkpointLimit("archive entries", 100000, int64(len(seen)+1), "entries")
++		if len(seen) >= limits.Entries {
++			return nil, checkpointLimit("archive entries", int64(limits.Entries), int64(len(seen)+1), "entries")
+ 		}
+ 		seen[path] = true
+ 		expanded += header.Size
+ 		if header.Size < 0 {
+ 			return nil, fmt.Errorf("invalid checkpoint entry size")
+ 		}
+-		if expanded > workspaceCheckpointExpandedMax {
+-			return nil, checkpointLimit("expanded tar", workspaceCheckpointExpandedMax, expanded, "bytes")
++		if expanded > limits.Expanded {
++			return nil, checkpointLimit("expanded tar", limits.Expanded, expanded, "bytes")
++		}
++		if base == nil {
++			if entryTypes[path] == tar.TypeDir && header.Typeflag != tar.TypeDir {
++				return nil, fmt.Errorf("checkpoint replaces implicit directory")
++			}
++			for parent := filepath.Dir(path); parent != "."; parent = filepath.Dir(parent) {
++				if prior := entryTypes[parent]; prior != 0 && prior != tar.TypeDir {
++					return nil, fmt.Errorf("non-directory parent in checkpoint: %s", path)
++				}
++				entryTypes[parent] = tar.TypeDir
++			}
++			entryTypes[path] = header.Typeflag
++			switch header.Typeflag {
++			case tar.TypeReg:
++				_, err = io.CopyN(io.Discard, reader, header.Size)
++			case tar.TypeDir:
++			case tar.TypeSymlink:
++			default:
++				return nil, fmt.Errorf("unsupported checkpoint entry")
++			}
++		} else {
++			err = restoreCheckpointEntryWithMeter(base, path, header, reader, meter)
+ 		}
+-		if err = restoreCheckpointEntry(base, path, header, reader); err != nil {
++		if err != nil {
+ 			return nil, err
+ 		}
+ 		if header.Typeflag == tar.TypeDir {
+@@ -612,6 +683,13 @@ func unpackWorkspaceCheckpoint(base *os.Root, source io.Reader) ([]checkpointDir
+ // the staging root. Regular file content is read from reader, which must be
+ // positioned at the entry body.
+ func restoreCheckpointEntry(base *os.Root, path string, header *tar.Header, reader io.Reader) error {
++	limits, err := checkpointpolicy.LoadForStore(true)
++	if err != nil {
++		return err
++	}
++	return restoreCheckpointEntryWithMeter(base, path, header, reader, checkpointpolicy.NewMeter(context.Background(), filepath.Dir(base.Name()), limits))
++}
++func restoreCheckpointEntryWithMeter(base *os.Root, path string, header *tar.Header, reader io.Reader, meter *checkpointpolicy.Meter) error {
+ 	if err := base.MkdirAll(filepath.Dir(path), 0755); err != nil {
+ 		return err
+ 	}
+@@ -625,7 +703,7 @@ func restoreCheckpointEntry(base *os.Root, path string, header *tar.Header, read
+ 		if err != nil {
+ 			return err
+ 		}
+-		_, err = io.CopyN(file, reader, header.Size)
++		_, err = io.CopyN(meter.Wrap(file), reader, header.Size)
+ 		if err == nil {
+ 			err = file.Sync()
+ 		}
+@@ -663,19 +741,11 @@ func ValidateWorkspaceCheckpoint(content []byte) error {
+ 	return ValidateWorkspaceCheckpointFrom(bytes.NewReader(content))
+ }
+ func ValidateWorkspaceCheckpointFrom(source io.Reader) error {
+-	temp, err := os.MkdirTemp("", "workspace-checkpoint-validate-")
++	limits, err := checkpointpolicy.LoadForStore(true)
+ 	if err != nil {
+ 		return err
+ 	}
+-	defer os.RemoveAll(temp)
+-	base, err := os.OpenRoot(temp)
+-	if err != nil {
+-		return err
+-	}
+-	defer base.Close()
+-	// Validation does not publish the tree, so leave its directories writable
+-	// for temporary-file cleanup.
+-	_, err = unpackWorkspaceCheckpoint(base, source)
++	_, err = unpackWorkspaceCheckpoint(nil, source, limits)
+ 	return err
+ }
+ 
+diff --git a/internal/runtime/workspace_checkpoint_limits_test.go b/internal/runtime/workspace_checkpoint_limits_test.go
+index 1641a847..9e7b1054 100644
+--- a/internal/runtime/workspace_checkpoint_limits_test.go
++++ b/internal/runtime/workspace_checkpoint_limits_test.go
+@@ -90,7 +90,7 @@ func TestCheckpointTransferLimitRejectsBeforeWriting(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 	defer file.Close()
+-	p.items = map[string]*checkpointTransfer{"transfer": {runID: "run", root: root, mode: domain.RunnerWorkspaceOperationCheckpointUpload, file: file, used: time.Now(), info: domain.WorkspaceCheckpointTransfer{Size: 8 << 20}}}
++	p.items = map[string]*checkpointTransfer{"transfer": {runID: "run", root: root, mode: domain.RunnerWorkspaceOperationCheckpointUpload, file: file, used: time.Now(), expires: time.Now().Add(time.Minute), info: domain.WorkspaceCheckpointTransfer{Size: 8 << 20}}}
+ 	_, err = p.handle(context.Background(), root, domain.RunnerWorkspaceRequest{RunID: "run", Operation: domain.RunnerWorkspaceOperationCheckpointAppend, CheckpointTransfer: &domain.WorkspaceCheckpointTransfer{ID: "transfer", Data: make([]byte, WorkspaceCheckpointChunkBytes+1)}})
+ 	if !errors.As(err, &limit) || limit.Stage != "transfer chunk" || limit.Limit != WorkspaceCheckpointChunkBytes {
+ 		t.Fatalf("wrong chunk error: %v", err)
+diff --git a/internal/runtime/workspace_checkpoint_test.go b/internal/runtime/workspace_checkpoint_test.go
+index 2771f194..e150fc4a 100644
+--- a/internal/runtime/workspace_checkpoint_test.go
++++ b/internal/runtime/workspace_checkpoint_test.go
+@@ -134,7 +134,7 @@ func TestWorkspaceCheckpointRejectsUnsafeAndCorruptArchivesAtomically(t *testing
+ 				t.Fatal("partial workspace exposed")
+ 			}
+ 			entries, _ := os.ReadDir(parent)
+-			if len(entries) != 0 {
++			if len(entries) != 1 || entries[0].Name() != ".checkpoint-budget.lock" {
+ 				t.Fatal("staging files leaked")
+ 			}
+ 		})
+@@ -202,7 +202,7 @@ func TestWorkspaceCheckpointRestoreNeverWritesThroughExternalSymlinks(t *testing
+ 				if escaped, _ := os.ReadDir(outside); len(escaped) != 0 {
+ 					t.Fatalf("restore escaped workspace: %v", escaped)
+ 				}
+-				if entries, _ := os.ReadDir(parent); len(entries) != 1 {
++				if entries, _ := os.ReadDir(parent); len(entries) != 2 {
+ 					t.Fatal("staging files leaked")
+ 				}
+ 			}
+diff --git a/internal/runtime/workspace_checkpoint_transfer.go b/internal/runtime/workspace_checkpoint_transfer.go
+index f38ee8a0..b7fef452 100644
+--- a/internal/runtime/workspace_checkpoint_transfer.go
++++ b/internal/runtime/workspace_checkpoint_transfer.go
+@@ -1,6 +1,7 @@
+ package runtime
+ 
+ import (
++	"agentflow/internal/checkpointpolicy"
+ 	"agentflow/internal/domain"
+ 	"context"
+ 	"crypto/rand"
+@@ -31,6 +32,7 @@ type checkpointTransfer struct {
+ 	info              domain.WorkspaceCheckpointTransfer
+ 	offset            int64
+ 	used              time.Time
++	expires           time.Time
+ }
+ 
+ // WorkspaceCheckpointStatus checks for a surviving checkout without archiving it.
+@@ -65,7 +67,8 @@ func (p *CheckpointTransfers) Sweep(now time.Time) {
+ 	defer p.mu.Unlock()
+ 	for id, item := range p.items {
+ 		if item.mu.TryLock() {
+-			if now.Sub(item.used) > 5*time.Minute {
++			limits, err := checkpointpolicy.LoadForStore(true)
++			if err != nil || now.Sub(item.used) > limits.Idle || now.After(item.expires) {
+ 				item.file.Close()
+ 				removeCheckpointFile(item.file)
+ 				delete(p.items, id)
+@@ -88,7 +91,15 @@ func (p *CheckpointTransfers) Close() {
+ }
+ 
+ func (p *CheckpointTransfers) Handle(ctx context.Context, root string, req domain.RunnerWorkspaceRequest) (response domain.RunnerWorkspaceResponse) {
+-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
++	limits, err := checkpointpolicy.LoadForStore(true)
++	if err != nil {
++		return domain.RunnerWorkspaceResponse{Status: 409, Error: err.Error()}
++	}
++	budget := limits.Operation
++	if req.Operation == domain.RunnerWorkspaceOperationCheckpointCommit {
++		budget = limits.Restore
++	}
++	ctx, cancel := context.WithTimeout(ctx, budget)
+ 	defer cancel()
+ 	response.Status = 200
+ 	value, err := p.handle(ctx, root, req)
+@@ -106,15 +117,32 @@ func (p *CheckpointTransfers) Handle(ctx context.Context, root string, req domai
+ 	return
+ }
+ func (p *CheckpointTransfers) handle(ctx context.Context, root string, req domain.RunnerWorkspaceRequest) (any, error) {
++	limits, err := checkpointpolicy.LoadForStore(true)
++	if err != nil {
++		return nil, err
++	}
+ 	p.Sweep(time.Now())
+ 	op := req.Operation
+ 	info := req.CheckpointTransfer
++	if op == domain.RunnerWorkspaceOperationCheckpointCapabilities {
++		return domain.WorkspaceCheckpointTransfer{Protocol: 2, MaxArchive: limits.Archive, MaxExpanded: limits.Expanded, MaxEntries: limits.Entries}, nil
++	}
++	if info != nil && info.Protocol >= 2 {
++		if info.MaxArchive <= 0 || info.MaxExpanded <= 0 || info.MaxEntries <= 0 || info.MaxArchive > limits.Archive || info.MaxExpanded > limits.Expanded || info.MaxEntries > limits.Entries {
++			return nil, fmt.Errorf("checkpoint policy exceeds Runner capability")
++		}
++		limits.Archive, limits.Expanded, limits.Entries = info.MaxArchive, info.MaxExpanded, info.MaxEntries
++	} else {
++		limits.Archive = min(limits.Archive, checkpointpolicy.LegacyArchive)
++		limits.Expanded = min(limits.Expanded, checkpointpolicy.LegacyExpanded)
++		limits.Entries = min(limits.Entries, 100000)
++	}
+ 	if op == domain.RunnerWorkspaceOperationCheckpointExport || op == domain.RunnerWorkspaceOperationCheckpointUpload {
+ 		if op == domain.RunnerWorkspaceOperationCheckpointUpload {
+-			if info != nil && info.Size > WorkspaceCheckpointArchiveMaxBytes {
+-				return nil, checkpointLimit("compressed archive", WorkspaceCheckpointArchiveMaxBytes, info.Size, "bytes")
++			if info != nil && info.Size > limits.Archive {
++				return nil, checkpointLimit("compressed archive", limits.Archive, info.Size, "bytes")
+ 			}
+-			if info == nil || info.Size <= 0 || info.Size > WorkspaceCheckpointArchiveMaxBytes || len(info.SHA256) != 64 {
++			if info == nil || info.Size <= 0 || info.Size > limits.Archive || len(info.SHA256) != 64 {
+ 				return nil, fmt.Errorf("invalid checkpoint upload manifest")
+ 			}
+ 			if _, err := hex.DecodeString(info.SHA256); err != nil {
+@@ -129,10 +157,21 @@ func (p *CheckpointTransfers) handle(ctx context.Context, root string, req domai
+ 		p.pending++
+ 		p.mu.Unlock()
+ 		defer func() { p.mu.Lock(); p.pending--; p.mu.Unlock() }()
+-		f, err := os.CreateTemp("", "agentflow-checkpoint-")
++		scratch, err := checkpointScratchDirectory()
++		if err != nil {
++			return nil, err
++		}
++		f, err := os.CreateTemp(scratch, "agentflow-checkpoint-")
++		if err != nil {
++			return nil, err
++		}
++		release, err := checkpointpolicy.Acquire(ctx, scratch, limits.Archive, limits)
+ 		if err != nil {
++			f.Close()
++			removeCheckpointFile(f)
+ 			return nil, err
+ 		}
++		defer release()
+ 		keep := false
+ 		defer func() {
+ 			if !keep {
+@@ -144,11 +183,16 @@ func (p *CheckpointTransfers) handle(ctx context.Context, root string, req domai
+ 		if _, err = rand.Read(raw); err != nil {
+ 			return nil, err
+ 		}
+-		item := &checkpointTransfer{runID: req.RunID, root: root, file: f, mode: op, used: time.Now()}
++		budget := limits.Operation
++		if op == domain.RunnerWorkspaceOperationCheckpointUpload {
++			budget = limits.Restore
++		}
++		item := &checkpointTransfer{runID: req.RunID, root: root, file: f, mode: op, used: time.Now(), expires: time.Now().Add(budget)}
+ 		item.info.ID = hex.EncodeToString(raw)
++		item.info.Protocol, item.info.MaxArchive, item.info.MaxExpanded, item.info.MaxEntries = 2, limits.Archive, limits.Expanded, limits.Entries
+ 		if op == domain.RunnerWorkspaceOperationCheckpointExport {
+ 			hash := sha256.New()
+-			if err = CreateWorkspaceCheckpointToContext(ctx, root, checkpointContextWriter{ctx, io.MultiWriter(f, hash)}); err != nil {
++			if err = createWorkspaceCheckpointWithLimits(ctx, root, checkpointContextWriter{ctx, checkpointpolicy.Writer(ctx, io.MultiWriter(f, hash), scratch, limits)}, limits); err != nil {
+ 				return nil, err
+ 			}
+ 			stat, err := f.Stat()
+@@ -184,6 +228,9 @@ func (p *CheckpointTransfers) handle(ctx context.Context, root string, req domai
+ 		return nil, fmt.Errorf("checkpoint transfer scope mismatch")
+ 	}
+ 	item.used = time.Now()
++	transferCtx, stop := context.WithDeadline(ctx, item.expires)
++	defer stop()
++	ctx = transferCtx
+ 	remove := func() {
+ 		p.mu.Lock()
+ 		delete(p.items, info.ID)
+@@ -211,6 +258,12 @@ func (p *CheckpointTransfers) handle(ctx context.Context, root string, req domai
+ 		if item.mode != domain.RunnerWorkspaceOperationCheckpointUpload || len(info.Data) == 0 || len(info.Data) > WorkspaceCheckpointChunkBytes || info.Offset != item.offset || int64(len(info.Data)) > item.info.Size-item.offset {
+ 			return nil, fmt.Errorf("invalid checkpoint chunk offset or size")
+ 		}
++		limits.Archive, limits.Expanded, limits.Entries = item.info.MaxArchive, item.info.MaxExpanded, item.info.MaxEntries
++		release, err := checkpointpolicy.Acquire(ctx, filepath.Dir(item.file.Name()), int64(len(info.Data)), limits)
++		if err != nil {
++			return nil, err
++		}
++		defer release()
+ 		n, err := item.file.WriteAt(info.Data, item.offset)
+ 		item.offset += int64(n)
+ 		if err != nil {
+@@ -235,7 +288,7 @@ func (p *CheckpointTransfers) handle(ctx context.Context, root string, req domai
+ 		if _, err := item.file.Seek(0, io.SeekStart); err != nil {
+ 			return nil, err
+ 		}
+-		if err := RestoreWorkspaceCheckpointFrom(root, checkpointContextReader{ctx, item.file}); err != nil {
++		if err := restoreWorkspaceCheckpointWithLimits(ctx, root, checkpointContextReader{ctx, item.file}, checkpointpolicy.Limits{Archive: item.info.MaxArchive, Expanded: item.info.MaxExpanded, Entries: item.info.MaxEntries, MinFree: limits.MinFree, StoreBytes: limits.StoreBytes, Operation: limits.Operation, Restore: limits.Restore, Idle: limits.Idle}); err != nil {
+ 			return nil, err
+ 		}
+ 		return map[string]bool{"restored": true}, nil
+@@ -243,8 +296,8 @@ func (p *CheckpointTransfers) handle(ctx context.Context, root string, req domai
+ 	return nil, fmt.Errorf("unsupported checkpoint transfer operation")
+ }
+ 
+-// Checkpoint files are created with os.CreateTemp in the process temp
+-// directory. Later lookups are keyed by a client-supplied id, so the path
++// Checkpoint files are created with os.CreateTemp in private Runner scratch
++// (or the legacy process temp directory). Later lookups are keyed by a client-supplied id, so the path
+ // recovered from that object is not a deletion path: only a single temp-dir
+ // entry with the CreateTemp prefix can be removed, and os.Root keeps the
+ // operation inside that directory.
+@@ -258,6 +311,13 @@ func removeCheckpointFile(file *os.File) {
+ 		return
+ 	}
+ 	temp, err := filepath.Abs(os.TempDir())
++	if filepath.Dir(name) != temp {
++		scratch, e := checkpointScratchDirectory()
++		if e != nil {
++			return
++		}
++		temp = scratch
++	}
+ 	if err != nil {
+ 		return
+ 	}
+@@ -311,3 +371,26 @@ func (r checkpointContextReader) Read(data []byte) (int, error) {
+ 	}
+ 	return r.reader.Read(data)
+ }
++
++// A dedicated Runner scratch directory keeps quota accounting separate from
++// unrelated process temporary files. It is not the platform persistent store.
++func checkpointScratchDirectory() (string, error) {
++	dir := os.Getenv("AGENTFLOW_CHECKPOINT_SCRATCH_DIR")
++	if dir == "" {
++		dir = filepath.Join(os.TempDir(), "agentflow-checkpoint-transfers")
++	}
++	if !filepath.IsAbs(dir) {
++		return "", fmt.Errorf("checkpoint scratch must be absolute")
++	}
++	if err := os.MkdirAll(dir, 0700); err != nil {
++		return "", err
++	}
++	i, err := os.Lstat(dir)
++	if err != nil {
++		return "", err
++	}
++	if !i.IsDir() || i.Mode()&os.ModeSymlink != 0 || i.Mode().Perm()&0077 != 0 {
++		return "", fmt.Errorf("checkpoint scratch must be a private directory")
++	}
++	return filepath.Clean(dir), nil
++}

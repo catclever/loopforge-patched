@@ -20,10 +20,10 @@ Build repository for compiling patched **official release** images of [`Tencent/
 The `prs` input defaults to the following ordered, space-separated list. Plain numbers refer to upstream `Tencent/LoopForge`; fork PRs use `fork#<number>` and are queried only from `catclever/LoopForge`:
 
 ```text
-2112 2163 2174 2198 2209 2221 fork#1 fork#3 fork#4 2322 fork#7 fork#6 fork#8 2346
+2112 2163 2174 2198 2209 2221 fork#1 fork#3 fork#4 2322 fork#7 fork#6 fork#8 2346 fork#9 fork#10
 ```
 
-The fork additions stay contiguous because they depend on each other: `fork#1` (external checkpoint/artifact storage), `fork#3` (migration, validation and SQL payload retirement; depends on #1), then `fork#4` (manual checkpoint/artifact reclamation; depends on #3). `fork#7` (workspace artifact editing with history and restore) depends on #1 and requires the history reclaim guard in #4. `fork#6` (shared child owner workspace restore) is based directly on v0.4.6 and is appended independently after #7. `fork#8` (artifact text editing UI) depends on #7 and is appended last. New patches are appended in order of addition unless dependencies require otherwise. To build with upstream patches only, supply `2112 2163 2174 2198 2209 2221 2322` as `prs`.
+The fork additions stay contiguous because they depend on each other: `fork#1` (external checkpoint/artifact storage), `fork#3` (migration, validation and SQL payload retirement; depends on #1), then `fork#4` (manual checkpoint/artifact reclamation; depends on #3). `fork#7` (workspace artifact editing with history and restore) depends on #1 and requires the history reclaim guard in #4. `fork#6` (shared child owner workspace restore) is based directly on v0.4.6 and is appended independently after #7. `fork#8` (artifact text editing UI) depends on #7. `fork#9` (backend-aware bounded large checkpoints and manual checkpoint API) and `fork#10` (manual storage compact/optimize) are independent increments on the same v0.4.6 + preceding patch-chain baseline; neither depends on the other. #10 extends the existing maintenance CLI without replacing migration/reclaim actions. New patches are appended in order of addition unless dependencies require otherwise. To build with upstream patches only, supply `2112 2163 2174 2198 2209 2221 2322` as `prs`.
 
 Fork patches are preferred from `patches/<tag>/fork/<number>.patch`; if absent, the workflow downloads that fork PR's diff. Every patch is checked and applied in list order, with immediate failure on invalid entries, API failures, duplicate/already-applied patches, or failed checks. Upstream PRs retain the merge-commit ancestor skip behavior.
 
@@ -75,3 +75,18 @@ Once the GHCR container package (`ghcr.io/catclever/loopforge-patched`) is set t
    ```
 
    *(If the package is Private, use `MIRROR=ghcr.io ./start.sh pull` to skip public mirror probing.)*
+
+### Checkpoint and compact development lines
+
+Both fork PRs use `codex/phase-a-patched-base` as their review base (v0.4.6 plus the existing chain through #2346). #9 is [`codex/phase-a-large-checkpoint`](https://github.com/catclever/LoopForge/pull/9); #10 is [`codex/phase-a-storage-compact`](https://github.com/catclever/LoopForge/pull/10). Their pinned patches contain only their respective increments, preserving the existing fork#8 and all previous patches. Generated frontend assets are excluded.
+
+The checkpoint API is `POST /api/runs/{id}/workspace/checkpoint`, requires project workspace write permission, and refuses active/cleaned/shared child workspaces. Verified external stores default to 4 GiB compressed / 16 GiB expanded / 500000 entries; SQL and unnegotiated Runner compatibility remain bounded by legacy limits. Matching Runner capabilities are required for the large policy.
+
+`agentflow-storage compact` previews table sizes by default. Applying OPTIMIZE additionally requires `--apply`, `--backup-id`, `--database`, `AGENTFLOW_STORAGE_COMPACT=true`, and a free-space check against `--data-dir` on the actual database filesystem. It only targets checkpoint/artifact chunk tables and checks MySQL's per-table status. This integration does not execute it, run migrations, build images, or deploy.
+
+Local validation (no GitHub API, image build, or deployment):
+
+```sh
+bash tests/test_apply_patches.sh
+bash tests/test_pinned_chain.sh /path/to/LoopForge v0.4.6
+```
