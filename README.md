@@ -93,4 +93,8 @@ bash tests/test_pinned_chain.sh /path/to/LoopForge v0.4.6
 
 ### Sidebar ordering and task grouping (fork#11)
 
-`fork/11.patch` pins PR #11 head `1634532e9334aa495fab04f4b00f12bcb9036de0` (commits `040147b7fe9fd0491e91f6f0c47d1de9d3151ae5` and `1634532e9334aa495fab04f4b00f12bcb9036de0`). The source diff is against parent `86bcbcd7cc033f259ff92d69694b8f1561e48445`. It adds actionable sidebar ordering, expandable run history, and latest pending run grouping by task with supporting lane/requirement fields. Generated after replaying the complete pinned chain through fork#13 on v0.4.6, it applies unchanged without conflict or context adaptations. Only fork#11 is appended; fork#12 is excluded and fork#13 is preserved.
+`fork/11.patch` pins PR #11 head `1634532e9334aa495fab04f4b00f12bcb9036de0` (commits `040147b7fe9fd0491e91f6f0c47d1de9d3151ae5` and `1634532e9334aa495fab04f4b00f12bcb9036de0`). The source diff is against parent `86bcbcd7cc033f259ff92d69694b8f1561e48445`. It adds actionable sidebar ordering, expandable run history, and latest pending run grouping by task with supporting lane/requirement fields. Generated after replaying the complete pinned chain through fork#13 on v0.4.6, it applies unchanged without conflict or context adaptations. The default chain appends fork#11 followed by fork#12; fork#13 is preserved.
+
+### Approval issue #90 race fix (fork#12)
+
+`fork/12.patch` pins PR #12 head `d8342ba139bf0bdfee729ad444ba549b9c9a03b6`, replayed onto the default chain after fork#13 and fork#11.
