@@ -1,21 +1,21 @@
 Source: https://github.com/catclever/LoopForge/pull/7
 Base-commit: 1d244208afdf579796a27c664bcb3d1a0e5a0026
-Source-commit: 72b6e118a229927407857cdf12ed7fbaa166f418
+Source-commit: bd9a4c12ff3916df9e4b3332ff0f8e5afee3d857
 Backport: full PR diff; adapt allModels context to preserve storageTransferRow and storageReclaimRow from fork PRs 3 and 4.
 Requires: fork/1.patch; history-aware reclaim guard in fork/4.patch.
 
 diff --git a/artifact-edit-implementation-report.md b/artifact-edit-implementation-report.md
 new file mode 100644
-index 000000000..9f23f72c9
+index 00000000..d084042b
 --- /dev/null
 +++ b/artifact-edit-implementation-report.md
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,77 @@
 +---
 +title: LoopForge 运行产物编辑实现报告
-+version: 2
++version: 3
 +status: implemented
 +produced_by_session: codex
-+produced_at: 2026-12-29
++produced_at: 2026-12-30
 +supersedes: /workspace/catclever/artifact-edit-implementation-report.md
 +---
 +
@@ -44,7 +44,7 @@ index 000000000..9f23f72c9
 +
 +## 实现语义
 +
-+工作区路径解析使用 `WorkspaceRoot + RepositoryDir + artifact.Path`，并通过真实路径检查拒绝路径穿越和 symlink 逃逸。编辑先准备同目录临时文件，继承原权限并 fsync；事务内锁定 run、CAS 校验 sha、写入历史、创建新 blob（内容大于 1 MiB 或非 UTF-8）并更新当前 artifact，之后原子 rename 临时文件再提交事务。小 UTF-8 内容写 inline；外置编辑生成新的 blob/object 记录，旧 blob 保留不变。工作区不存在或目标文件不可用时不修改数据库。
++工作区路径解析使用 `runtime run workspace + RepositoryDir + artifact.Path`，并通过真实路径检查拒绝路径穿越和 symlink 逃逸。编辑先准备同目录临时文件，继承原权限并 fsync；事务内锁定 run、CAS 校验 sha、写入历史、创建新 blob（内容大于 1 MiB 或非 UTF-8）并更新当前 artifact，之后原子 rename 临时文件再提交事务。小 UTF-8 内容写 inline；外置编辑生成新的 blob/object 记录，旧 blob 保留不变。工作区不存在或目标文件不可用时不修改数据库。
 +
 +## 测试证据
 +
@@ -62,12 +62,37 @@ index 000000000..9f23f72c9
 +- gate/approval 没有 artifact hash 绑定，当前以明确 warning 要求重新审批；未自动失效旧审批。
 +- PR1 storage object 的 GC 引用计数/保留策略尚未扩展到 artifact history；旧对象保留，但后续 GC 必须把 `run_artifact_history.blob_id` 纳入引用扫描。
 +- 恢复外置历史版本依赖旧 blob 仍可读；若 GC 先错误回收会失败，因此 GC 改造是部署前置。
++
++
++## 2026-12-30 F2 workspace 保存回归修复
++
++根因：`runs.workspace_root` 是工作区集合根目录，不是单个 run 的目录。原实现直接拼接 artifact path，漏过 runtime manager 的 run 目录解析；原测试同样把文件放在公共根目录，因此未发现此错误。
++
++修复：HTTP 编辑与恢复复用 workspace file API 的 `workspaceOwner()` 与 `engine.LocalRunWorkspace()`，包含共享 owner、child-first 绑定回退、workspace_host/实例检查和 runtime manager 路径规则。repo 直接调用路径也使用 `runtime.Manager.RunWorkspace()` 并解析共享 owner。远程 Runner 尚缺事务式编辑协议，明确返回 409，不会在控制端读写远程路径；这仍是功能限制。历史列表只读数据库，不需工作区解析。
++
++路径穿越、目录与叶子 symlink 拒绝、权限保留、CAS/历史/blob 行为保持；修复 CAS 失败未替换文件时不应回滚文件的问题。
++
++回归覆盖：公共根/run-id/path、repo 子目录、shared owner 保存/恢复/两条审计记录、权限、Runner 安全拒绝、目录/叶子 symlink 与路径穿越，以及原 blob 测试。
++
++本轮命令环境：`PATH=/workspace/catclever/tools/go/bin:$PATH GOTMPDIR=/workspace/catclever/.gotmp TMPDIR=/workspace/catclever/.gotmp`。最初继承的 TMPDIR 指向不存在的 `/workspace/.codex-tmp/pr3artifactfix`，导致测试启动失败；显式修正后测试正常。
++
++- `go test ./internal/repo -run TestArtifactEdit -count=1 -timeout=2m`：PASS。
++- `go test ./internal/repo -count=1 -timeout=3m`：PASS，45.191s。
++- `npm --prefix chatbot run build`：PASS，生成未提交的测试 embed 产物。
++- `go test ./internal/httpapi -run 'TestArtifactEditWorkspace|TestRunHTMLArtifact' -count=1 -timeout=3m`：PASS，0.281s；首次 fixture 缺 WorkspaceHost 被统一实例检查正确拒绝，补齐本机绑定后通过。
++- 补丁链验证见本轮后续记录。
++
++未对生产 DB/platform 做任何读写、部署或重启；生产 F2 需运维构建并部署修复版本后再验证，当前不宣称在线 F2 已通过。
++
++最终 HTTP 回归（含共享 owner、本机绑定、跨实例/远程 Runner 拒绝）复跑 PASS。测试 fixture 更新绑定字段需直接更新临时 SQLite，因 `PutRun` 按产品语义保留原绑定。
++
++修复实现提交：`a8633f70`。fork origin 推送成功；最终测试/报告提交见分支 HEAD。构建补丁遵循 `loopforge-patched` README，完整 PR diff 仅适配 allModels 上下文；在临时 v0.4.6 checkout 按原顺序应用全部 pinned patches，更新 #7 后 #6/#8/2346 仍可应用。`tests/test_apply_patches.sh` PASS。下一步需由运维会话按 README 构建镜像，部署后重新跑 F2；本会话未构建发布镜像或部署。
 diff --git a/internal/httpapi/artifact_edit.go b/internal/httpapi/artifact_edit.go
 new file mode 100644
-index 000000000..2ce1ee37c
+index 00000000..15024610
 --- /dev/null
 +++ b/internal/httpapi/artifact_edit.go
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,90 @@
 +package httpapi
 +
 +import (
@@ -91,7 +116,11 @@ index 000000000..2ce1ee37c
 +		c.JSON(400, gin.H{"error": "invalid JSON"})
 +		return
 +	}
-+	art, v, err := h.repo.EditArtifact(c.Request.Context(), runID, aid, strings.TrimSpace(req.BaseSHA256), req.Content)
++	root, ok := h.artifactWorkspace(c)
++	if !ok {
++		return
++	}
++	art, v, err := h.repo.EditArtifactWithOptions(c.Request.Context(), runID, aid, strings.TrimSpace(req.BaseSHA256), req.Content, repo.ArtifactEditOptions{Workspace: root})
 +	if err != nil {
 +		code := 409
 +		if errors.Is(err, repo.ErrArtifactWorkspaceUnavailable) {
@@ -118,15 +147,130 @@ index 000000000..2ce1ee37c
 +		BaseSHA256 string `json:"base_sha256"`
 +	}
 +	_ = c.ShouldBindJSON(&req)
-+	a, v, err := h.repo.RestoreArtifactVersion(c.Request.Context(), c.Param("id"), c.Param("artifactId"), c.Param("versionId"), req.BaseSHA256)
++	root, ok := h.artifactWorkspace(c)
++	if !ok {
++		return
++	}
++	a, v, err := h.repo.RestoreArtifactVersionWithOptions(c.Request.Context(), c.Param("id"), c.Param("artifactId"), c.Param("versionId"), req.BaseSHA256, repo.ArtifactEditOptions{Workspace: root})
 +	if err != nil {
 +		c.JSON(409, gin.H{"error": err.Error()})
 +		return
 +	}
 +	c.JSON(200, gin.H{"artifact": a, "history_id": v.ID, "affected": "future_downstream_only", "warning": "现有 gate/approval 未绑定 artifact hash；恢复后需重新审批"})
 +}
++
++// Resolve through the same owner and host checks as the workspace file API.
++// Remote Runner edits require a transactional Runner protocol; reject rather
++// than touching a similarly named path on the control-plane host.
++func (h *runsHandlers) artifactWorkspace(c *gin.Context) (string, bool) {
++	run, ok := h.repo.RunState(c.Param("id"))
++	if !ok {
++		c.JSON(404, gin.H{"error": "run not found"})
++		return "", false
++	}
++	owner, ok := h.workspaceOwner(run)
++	if !ok || !owner.WorkspaceCleanedAt.IsZero() || h.engine.RunExecutionRunner(owner) != "" {
++		c.JSON(409, gin.H{"code": "artifact_edit_failed", "error": "artifact workspace unavailable: owner missing, cleaned, or remote Runner"})
++		return "", false
++	}
++	if strings.TrimSpace(owner.WorkspaceRoot) == "" {
++		owner.WorkspaceRoot, owner.WorkspaceHost = run.WorkspaceRoot, run.WorkspaceHost
++	}
++	root, reason := h.engine.LocalRunWorkspace(owner)
++	if reason != "" {
++		c.JSON(409, gin.H{"code": "artifact_edit_failed", "error": reason})
++		return "", false
++	}
++	return root, true
++}
+diff --git a/internal/httpapi/artifact_edit_workspace_test.go b/internal/httpapi/artifact_edit_workspace_test.go
+new file mode 100644
+index 00000000..64e655e5
+--- /dev/null
++++ b/internal/httpapi/artifact_edit_workspace_test.go
+@@ -0,0 +1,80 @@
++package httpapi
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"net/http"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"agentflow/internal/domain"
++)
++
++func TestArtifactEditWorkspaceUsesWorkspaceFileOwnerResolution(t *testing.T) {
++	f := cvBNewHTTPFixture(t)
++	host, err := os.Hostname()
++	if err != nil {
++		t.Fatal(err)
++	}
++	root := f.e.RunWorkspace("artifact-owner")
++	if err := os.MkdirAll(filepath.Join(root, "repo"), 0700); err != nil {
++		t.Fatal(err)
++	}
++	file := filepath.Join(root, "repo", "result.txt")
++	if err := os.WriteFile(file, []byte("before"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	sum := sha256.Sum256([]byte("before"))
++	base := hex.EncodeToString(sum[:])
++	for _, run := range []domain.Run{
++		{ID: "artifact-owner", Status: "succeeded", WorkspaceRoot: filepath.Dir(root), WorkspaceHost: host, ExecutionContext: domain.TelemetryContext{ProjectID: "platform"}},
++		{ID: "artifact-child", Status: "succeeded", ExecutionContext: domain.TelemetryContext{ProjectID: "platform", WorkspaceRunID: "artifact-owner"}, Artifacts: []domain.Artifact{{ID: "artifact-child-result", Name: "result", Path: "result.txt", RepositoryDir: "repo", Content: "before", SHA256: base, Size: 6}}},
++	} {
++		if err := f.s.PutRun(run); err != nil {
++			t.Fatal(err)
++		}
++	}
++	res := cvBRequest(t, f, http.MethodPut, "/api/runs/artifact-child/artifact-edit/artifact-child-result/content", map[string]any{"base_sha256": base, "content": "after"}, true)
++	if res.Code != 200 {
++		t.Fatalf("save %d: %s", res.Code, res.Body)
++	}
++	data, err := os.ReadFile(file)
++	if err != nil || string(data) != "after" {
++		t.Fatalf("file=%q err=%v", data, err)
++	}
++	art, ok := f.s.Artifact("artifact-child", "artifact-child-result")
++	if !ok || art.Content != "after" || art.SHA256 == base {
++		t.Fatalf("artifact=%+v", art)
++	}
++	owner, ok := f.s.Run("artifact-owner")
++	if !ok {
++		t.Fatal("missing owner")
++	}
++	owner.WorkspaceHost = "different-instance"
++	if err := f.s.DB.Table("runs").Where("id = ?", owner.ID).Update("workspace_host", owner.WorkspaceHost).Error; err != nil {
++		t.Fatal(err)
++	}
++	rejected := cvBRequest(t, f, http.MethodPut, "/api/runs/artifact-child/artifact-edit/artifact-child-result/content", map[string]any{"base_sha256": art.SHA256, "content": "wrong host"}, true)
++	if rejected.Code != 409 {
++		t.Fatalf("foreign host status=%d", rejected.Code)
++	}
++	owner.WorkspaceHost = host
++	if err := f.s.DB.Table("runs").Where("id = ?", owner.ID).Update("workspace_host", host).Error; err != nil {
++		t.Fatal(err)
++	}
++	owner.ExecutionContext.ExecutionRunnerID = "remote-runner"
++	owner.ExecutionContext.ExecutionMode = domain.ExecutionModeRunner
++	if err := f.s.PutRun(owner); err != nil {
++		t.Fatal(err)
++	}
++	rejected = cvBRequest(t, f, http.MethodPut, "/api/runs/artifact-child/artifact-edit/artifact-child-result/content", map[string]any{"base_sha256": art.SHA256, "content": "wrong runner"}, true)
++	if rejected.Code != 409 {
++		t.Fatalf("remote runner status=%d", rejected.Code)
++	}
++	data, _ = os.ReadFile(file)
++	if string(data) != "after" {
++		t.Fatalf("rejected write changed file: %q", data)
++	}
++
++}
 diff --git a/internal/httpapi/server.go b/internal/httpapi/server.go
-index d98e70503..c37b77f50 100644
+index d98e7050..c37b77f5 100644
 --- a/internal/httpapi/server.go
 +++ b/internal/httpapi/server.go
 @@ -648,6 +648,9 @@ func newWithNotifications(s *repo.Store, e *engine.Engine, syncSvc *tracker.Serv
@@ -141,10 +285,10 @@ index d98e70503..c37b77f50 100644
  	g.POST("/api/runs/:id/retry", api.runs.run)
 diff --git a/internal/repo/artifact_edit.go b/internal/repo/artifact_edit.go
 new file mode 100644
-index 000000000..cbd5d7642
+index 00000000..48cadd9d
 --- /dev/null
 +++ b/internal/repo/artifact_edit.go
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,272 @@
 +package repo
 +
 +import (
@@ -162,6 +306,7 @@ index 000000000..cbd5d7642
 +	"unicode/utf8"
 +
 +	"agentflow/internal/domain"
++	"agentflow/internal/runtime"
 +	"github.com/google/uuid"
 +	"gorm.io/gorm"
 +)
@@ -179,7 +324,10 @@ index 000000000..cbd5d7642
 +	Size                                                       int64
 +	CreatedAt                                                  time.Time
 +}
-+type ArtifactEditOptions struct{ Actor, Reason, Source string }
++type ArtifactEditOptions struct {
++	Actor, Reason, Source string
++	Workspace             string
++}
 +
 +func safeArtifactPath(root, repositoryDir, rel string) (string, error) {
 +	if strings.TrimSpace(root) == "" {
@@ -187,7 +335,7 @@ index 000000000..cbd5d7642
 +	}
 +	joined := filepath.Join(repositoryDir, rel)
 +	clean := filepath.Clean(joined)
-+	if clean == "." || filepath.IsAbs(rel) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
++	if clean == "." || filepath.IsAbs(repositoryDir) || filepath.IsAbs(rel) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
 +		return "", ErrArtifactPathUnsafe
 +	}
 +	root, err := filepath.Abs(root)
@@ -211,6 +359,9 @@ index 000000000..cbd5d7642
 +	if err != nil || relRoot == ".." || strings.HasPrefix(relRoot, ".."+string(os.PathSeparator)) {
 +		return "", ErrArtifactPathUnsafe
 +	}
++	if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
++		return "", ErrArtifactPathUnsafe
++	}
 +	return target, nil
 +}
 +
@@ -230,7 +381,28 @@ index 000000000..cbd5d7642
 +	if !ok {
 +		return domain.Artifact{}, ArtifactVersion{}, ErrArtifactWorkspaceUnavailable
 +	}
-+	target, err := safeArtifactPath(run.WorkspaceRoot, row.RepositoryDir, row.Path)
++	root := opts.Workspace
++	if root == "" {
++		if run.ExecutionContext.ExecutionRunnerID != "" {
++			return domain.Artifact{}, ArtifactVersion{}, ErrArtifactWorkspaceUnavailable
++		}
++		ownerID := strings.TrimSpace(run.ExecutionContext.WorkspaceRunID)
++		if ownerID != "" && ownerID != run.ID {
++			owner, err := r.RunHeader(ownerID)
++			if err != nil || owner.ExecutionContext.ProjectID != run.ExecutionContext.ProjectID || owner.IsPersonalWorkspace() || !owner.WorkspaceCleanedAt.IsZero() {
++				return domain.Artifact{}, ArtifactVersion{}, ErrArtifactWorkspaceUnavailable
++			}
++			if owner.WorkspaceRoot == "" {
++				owner.WorkspaceRoot = run.WorkspaceRoot
++			}
++			run = owner
++		}
++		if run.ExecutionContext.ExecutionRunnerID != "" || !run.WorkspaceCleanedAt.IsZero() {
++			return domain.Artifact{}, ArtifactVersion{}, ErrArtifactWorkspaceUnavailable
++		}
++		root = runtime.NewManager(run.WorkspaceRoot).RunWorkspace(run.ID)
++	}
++	target, err := safeArtifactPath(root, row.RepositoryDir, row.Path)
 +	if err != nil {
 +		return domain.Artifact{}, ArtifactVersion{}, err
 +	}
@@ -273,6 +445,7 @@ index 000000000..cbd5d7642
 +	versionID := uuid.NewString()
 +	hist := runArtifactVersionRow{ID: versionID, ArtifactID: artifactID, RunID: runID, SHA256: row.SHA256, SizeBytes: int64(len(old)), MediaType: row.MediaType, Path: row.Path, Content: row.Content, BlobID: row.BlobID, Actor: opts.Actor, Reason: opts.Reason, Source: opts.Source, Created: &now}
 +	var newBlobID string
++	replaced := false
 +	err = r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 +		if _, e := r.takeRunForUpdate(tx, runID); e != nil {
 +			return e
@@ -304,10 +477,16 @@ index 000000000..cbd5d7642
 +		if e := tx.Model(&runArtifactRow{}).Where("run_id=? AND id=? AND sha256=?", runID, artifactID, base).Updates(values).Error; e != nil {
 +			return e
 +		}
-+		return os.Rename(tmpName, target)
++		if err := os.Rename(tmpName, target); err != nil {
++			return err
++		}
++		replaced = true
++		return nil
 +	})
 +	if err != nil {
-+		_ = restoreArtifactFile(target, old, st.Mode())
++		if replaced {
++			_ = restoreArtifactFile(target, old, st.Mode())
++		}
 +		return domain.Artifact{}, ArtifactVersion{}, err
 +	}
 +	row.Content = content
@@ -357,6 +536,10 @@ index 000000000..cbd5d7642
 +	return out, err
 +}
 +func (r *RunsRepo) RestoreArtifactVersion(ctx context.Context, runID, artifactID, versionID, base string) (domain.Artifact, ArtifactVersion, error) {
++	return r.RestoreArtifactVersionWithOptions(ctx, runID, artifactID, versionID, base, ArtifactEditOptions{})
++}
++
++func (r *RunsRepo) RestoreArtifactVersionWithOptions(ctx context.Context, runID, artifactID, versionID, base string, opts ArtifactEditOptions) (domain.Artifact, ArtifactVersion, error) {
 +	var v runArtifactVersionRow
 +	if err := r.DB.WithContext(ctx).Where("run_id=? AND artifact_id=? AND id=?", runID, artifactID, versionID).Take(&v).Error; err != nil {
 +		return domain.Artifact{}, ArtifactVersion{}, err
@@ -374,14 +557,16 @@ index 000000000..cbd5d7642
 +		}
 +		content = string(b)
 +	}
-+	return r.EditArtifactWithOptions(ctx, runID, artifactID, base, content, ArtifactEditOptions{Source: "restore", Reason: "restore historical version " + versionID})
++	opts.Source = "restore"
++	opts.Reason = "restore historical version " + versionID
++	return r.EditArtifactWithOptions(ctx, runID, artifactID, base, content, opts)
 +}
 diff --git a/internal/repo/artifact_edit_test.go b/internal/repo/artifact_edit_test.go
 new file mode 100644
-index 000000000..0c428f213
+index 00000000..62ef14f4
 --- /dev/null
 +++ b/internal/repo/artifact_edit_test.go
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,213 @@
 +package repo
 +
 +import (
@@ -406,12 +591,17 @@ index 000000000..0c428f213
 +	}
 +	defer store.Close()
 +	workspace := t.TempDir()
++	workspaceRoot := workspace
++	workspace = filepath.Join(workspaceRoot, "artifact-edit-run")
++	if err := os.Mkdir(workspace, 0700); err != nil {
++		t.Fatal(err)
++	}
 +	path := filepath.Join(workspace, "report.txt")
 +	if err := os.WriteFile(path, []byte("before"), 0600); err != nil {
 +		t.Fatal(err)
 +	}
 +	runID, artifactID := "artifact-edit-run", "artifact-edit-artifact"
-+	if err := store.PutRun(domain.Run{ID: runID, Status: "succeeded", WorkspaceRoot: workspace, Nodes: map[string]*domain.NodeRun{}}); err != nil {
++	if err := store.PutRun(domain.Run{ID: runID, Status: "succeeded", WorkspaceRoot: workspaceRoot, Nodes: map[string]*domain.NodeRun{}}); err != nil {
 +		t.Fatal(err)
 +	}
 +	oldSum := sha256.Sum256([]byte("before"))
@@ -461,13 +651,18 @@ index 000000000..0c428f213
 +	}
 +	defer store.Close()
 +	workspace := t.TempDir()
++	workspaceRoot := workspace
++	workspace = filepath.Join(workspaceRoot, "artifact-large-run")
++	if err := os.Mkdir(workspace, 0700); err != nil {
++		t.Fatal(err)
++	}
 +	path := filepath.Join(workspace, "large.bin")
 +	old := []byte("old external")
 +	if err := os.WriteFile(path, old, 0600); err != nil {
 +		t.Fatal(err)
 +	}
 +	runID, artifactID := "artifact-large-run", "artifact-large"
-+	if err := store.PutRun(domain.Run{ID: runID, Status: "succeeded", WorkspaceRoot: workspace, Nodes: map[string]*domain.NodeRun{}}); err != nil {
++	if err := store.PutRun(domain.Run{ID: runID, Status: "succeeded", WorkspaceRoot: workspaceRoot, Nodes: map[string]*domain.NodeRun{}}); err != nil {
 +		t.Fatal(err)
 +	}
 +	oldBlob, err := store.SaveArtifactBlob(context.Background(), runID, "old-blob", bytes.NewReader(old))
@@ -499,8 +694,94 @@ index 000000000..0c428f213
 +		t.Fatalf("new blob len=%d err=%v", len(got), err)
 +	}
 +}
++
++func TestArtifactEditSharedOwnerRepositoryAndRestore(t *testing.T) {
++	store, err := OpenTest()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer store.Close()
++	root := t.TempDir()
++	dir := filepath.Join(root, "owner", "repo", "nested")
++	if err := os.MkdirAll(dir, 0700); err != nil {
++		t.Fatal(err)
++	}
++	file := filepath.Join(dir, "result.txt")
++	if err := os.WriteFile(file, []byte("old"), 0750); err != nil {
++		t.Fatal(err)
++	}
++	for _, run := range []domain.Run{
++		{ID: "owner", Status: "succeeded", WorkspaceRoot: root, ExecutionContext: domain.TelemetryContext{ProjectID: "project"}},
++		{ID: "child", Status: "succeeded", ExecutionContext: domain.TelemetryContext{ProjectID: "project", WorkspaceRunID: "owner"}},
++	} {
++		if err := store.PutRun(run); err != nil {
++			t.Fatal(err)
++		}
++	}
++	sum := sha256.Sum256([]byte("old"))
++	base := hex.EncodeToString(sum[:])
++	if err := store.DB.Create(&runArtifactRow{ID: "shared-art", RunID: "child", RepositoryDir: "repo", Path: "nested/result.txt", Content: "old", SHA256: base, SizeBytes: 3}).Error; err != nil {
++		t.Fatal(err)
++	}
++	current, history, err := store.EditArtifact(context.Background(), "child", "shared-art", base, "new body")
++	if err != nil {
++		t.Fatal(err)
++	}
++	data, err := os.ReadFile(file)
++	if err != nil || string(data) != "new body" {
++		t.Fatalf("file=%q err=%v", data, err)
++	}
++	info, _ := os.Stat(file)
++	if info.Mode().Perm() != 0750 {
++		t.Fatalf("permissions=%v", info.Mode())
++	}
++	restored, _, err := store.RestoreArtifactVersion(context.Background(), "child", "shared-art", history.ID, current.SHA256)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if restored.SHA256 != base {
++		t.Fatalf("restore sha=%s", restored.SHA256)
++	}
++	versions, err := store.ArtifactVersions(context.Background(), "child", "shared-art")
++	if err != nil || len(versions) != 2 {
++		t.Fatalf("history=%v err=%v", versions, err)
++	}
++	data, _ = os.ReadFile(file)
++	if string(data) != "old" {
++		t.Fatalf("restored file=%q", data)
++	}
++}
++
++func TestArtifactEditRejectsRunnerAndLeafSymlink(t *testing.T) {
++	store, err := OpenTest()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer store.Close()
++	root := t.TempDir()
++	run := domain.Run{ID: "runner-run", Status: "succeeded", WorkspaceRoot: root, ExecutionContext: domain.TelemetryContext{ExecutionRunnerID: "runner"}}
++	if err := store.PutRun(run); err != nil {
++		t.Fatal(err)
++	}
++	if err := store.DB.Create(&runArtifactRow{ID: "runner-art", RunID: run.ID, Path: "file", SHA256: "base"}).Error; err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := store.EditArtifact(context.Background(), run.ID, "runner-art", "base", "new"); !errors.Is(err, ErrArtifactWorkspaceUnavailable) {
++		t.Fatalf("runner err=%v", err)
++	}
++	target := filepath.Join(t.TempDir(), "outside")
++	if err := os.WriteFile(target, []byte("outside"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Symlink(target, filepath.Join(root, "link")); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := safeArtifactPath(root, "", "link"); !errors.Is(err, ErrArtifactPathUnsafe) {
++		t.Fatalf("leaf symlink err=%v", err)
++	}
++}
 diff --git a/internal/repo/models.go b/internal/repo/models.go
-index 9b40a2f59..4a1112e35 100644
+index 9b40a2f5..4a1112e3 100644
 --- a/internal/repo/models.go
 +++ b/internal/repo/models.go
 @@ -440,6 +440,24 @@ type runArtifactRow struct {
@@ -539,7 +820,7 @@ index 9b40a2f59..4a1112e35 100644
  		runnerRow{}, runnerTaskRow{}, runnerTaskEventRow{}, userRunnerPrefRow{}, userProjectRunnerPrefRow{}, platformRunnerSettingsRow{},
 diff --git a/migrations/062_run_artifact_history.sql b/migrations/062_run_artifact_history.sql
 new file mode 100644
-index 000000000..83339e944
+index 00000000..83339e94
 --- /dev/null
 +++ b/migrations/062_run_artifact_history.sql
 @@ -0,0 +1,18 @@

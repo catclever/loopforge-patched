@@ -32,7 +32,7 @@ For `v0.4.6`, the pinned sources are:
 - `fork/1.patch`: `b0ca6f4b884d1bc887ff3f1194df235b0095378d`, based on `86bcbcd7cc033f259ff92d69694b8f1561e48445`; deployment documentation is relocated after existing backports.
 - `fork/3.patch`: `2c1abb453354612a10ca9fd3e5fc330ea584abe8`, based on `b0ca6f4b884d1bc887ff3f1194df235b0095378d`; unchanged commit diff.
 - `fork/4.patch`: original reclaim source `92a3d0edef94579dd4040db4431a7854928c38eb`, based on `2c1abb453354612a10ca9fd3e5fc330ea584abe8`, plus the guard diff `a8f61c155ecb507f310cb6e5464abd87393411be..6871a876d4dbc69bc6100649c9976bc8bc711594`. This protects historical legacy blobs and external objects, including retries and deployments without a history table; its production code is unchanged and test fixtures accommodate #7 AutoMigrate and explicitly test a missing history table. It does not import the whole rebased PR.
-- `fork/7.patch`: full PR diff `1d244208afdf579796a27c664bcb3d1a0e5a0026..72b6e118a229927407857cdf12ed7fbaa166f418`, with only `allModels` context adapted to preserve the migration/reclaim model registrations.
+- `fork/7.patch`: full PR diff `1d244208afdf579796a27c664bcb3d1a0e5a0026..bd9a4c12ff3916df9e4b3332ff0f8e5afee3d857`, with only `allModels` context adapted to preserve the migration/reclaim model registrations.
 - `fork/6.patch`: source `207bd0f07394cd092b7fe02d06554a392a27e35d`, based on v0.4.6 `86bcbcd7cc033f259ff92d69694b8f1561e48445`; unchanged diff, no dependency on the fork storage chain.
 - `fork/8.patch`: source `0f83b0cba425c699cc6c4b4ed6f63ceb8d959b52`, based on PR7 `72b6e118a229927407857cdf12ed7fbaa166f418`; unchanged frontend diff for Markdown/JSON/plain text editing UI.
 
