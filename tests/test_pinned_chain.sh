@@ -15,6 +15,10 @@ git -C "$SOURCE" worktree add --detach "$TEMP/source" "$BASE" >/dev/null
 while read -r kind number; do
   patch="$ROOT/patches/v0.4.6/$number.patch"
   [[ "$kind" != fork ]] || patch="$ROOT/patches/v0.4.6/fork/$number.patch"
+  if [[ "$kind:$number" == fork:9 ]]; then
+    git -C "$TEMP/source" apply --check "$ROOT/patches/v0.4.6/fork/10.patch"
+    echo 'PASS fork#10 independently before fork#9'
+  fi
   git -C "$TEMP/source" apply --check "$patch"
   git -C "$TEMP/source" apply "$patch"
   echo "PASS $kind#$number"
