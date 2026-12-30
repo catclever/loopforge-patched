@@ -20,7 +20,7 @@ on:
       prs:
         description: "Ordered PRs: upstream numbers or fork#<number>"
         required: true
-        default: "2112 2163 2174 2198 2209 2221 fork#1 fork#3 fork#4 2322 fork#7 fork#6 fork#8 2346 fork#9 fork#10 fork#13"
+        default: "2112 2163 2174 2198 2209 2221 fork#1 fork#3 fork#4 2322 fork#7 fork#6 fork#8 2346 fork#9 fork#10 fork#13 fork#11"
         type: string
       push:
         description: "Push built image to GHCR"

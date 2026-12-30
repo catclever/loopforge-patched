@@ -20,7 +20,7 @@ Build repository for compiling patched **official release** images of [`Tencent/
 The `prs` input defaults to the following ordered, space-separated list. Plain numbers refer to upstream `Tencent/LoopForge`; fork PRs use `fork#<number>` and are queried only from `catclever/LoopForge`:
 
 ```text
-2112 2163 2174 2198 2209 2221 fork#1 fork#3 fork#4 2322 fork#7 fork#6 fork#8 2346 fork#9 fork#10 fork#13
+2112 2163 2174 2198 2209 2221 fork#1 fork#3 fork#4 2322 fork#7 fork#6 fork#8 2346 fork#9 fork#10 fork#13 fork#11
 ```
 
 The fork additions stay contiguous because they depend on each other: `fork#1` (external checkpoint/artifact storage), `fork#3` (migration, validation and SQL payload retirement; depends on #1), then `fork#4` (manual checkpoint/artifact reclamation; depends on #3). `fork#7` (workspace artifact editing with history and restore) depends on #1 and requires the history reclaim guard in #4. `fork#6` (shared child owner workspace restore) is based directly on v0.4.6 and is appended independently after #7. `fork#8` (artifact text editing UI) depends on #7. `fork#9` (backend-aware bounded large checkpoints and manual checkpoint API) and `fork#10` (manual storage compact/optimize) are independent increments on the same v0.4.6 + preceding patch-chain baseline; neither depends on the other. #10 extends the existing maintenance CLI without replacing migration/reclaim actions. New patches are appended in order of addition unless dependencies require otherwise. To build with upstream patches only, supply `2112 2163 2174 2198 2209 2221 2322` as `prs`.
@@ -90,3 +90,7 @@ Local validation (no GitHub API, image build, or deployment):
 bash tests/test_apply_patches.sh
 bash tests/test_pinned_chain.sh /path/to/LoopForge v0.4.6
 ```
+
+### Sidebar ordering and task grouping (fork#11)
+
+`fork/11.patch` pins PR #11 head `1634532e9334aa495fab04f4b00f12bcb9036de0` (commits `040147b7fe9fd0491e91f6f0c47d1de9d3151ae5` and `1634532e9334aa495fab04f4b00f12bcb9036de0`). The source diff is against parent `86bcbcd7cc033f259ff92d69694b8f1561e48445`. It adds actionable sidebar ordering, expandable run history, and latest pending run grouping by task with supporting lane/requirement fields. Generated after replaying the complete pinned chain through fork#13 on v0.4.6, it applies unchanged without conflict or context adaptations. Only fork#11 is appended; fork#12 is excluded and fork#13 is preserved.
