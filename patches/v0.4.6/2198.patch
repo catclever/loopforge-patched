@@ -1,5 +1,7 @@
+Source: https://github.com/Tencent/LoopForge/pull/2198
+Source-commit: e1e5f70ce5905418ddb7d1cf8b8a6cb8b50fc396
 diff --git a/internal/runtime/workspace_checkpoint.go b/internal/runtime/workspace_checkpoint.go
-index f3564750b3..f22ea487e0 100644
+index f3564750..e710b88e 100644
 --- a/internal/runtime/workspace_checkpoint.go
 +++ b/internal/runtime/workspace_checkpoint.go
 @@ -38,7 +38,12 @@ var checkpointRestoreExcludedNames = []string{".agentflow"}
@@ -11,13 +13,80 @@ index f3564750b3..f22ea487e0 100644
 +	slices.Clone(checkpointRestoreExcludedNames),
 +	"node_modules", ".cache", "__pycache__", ".zvec-grep", ".next",
 +	".umi", ".umi-production", ".mfsu", ".nuxt", ".turbo", ".vite", ".parcel-cache",
-+	"build", "dist", "target",
 +)
++var checkpointBuildOutputNames = []string{"build", "dist", "target"}
  
  // WorkspaceDirHasContent reports whether root already holds user or repository
  // files on disk. An empty directory or one containing only the platform's
+@@ -145,7 +150,7 @@ func CreateWorkspaceCheckpointToContext(ctx context.Context, root string, destin
+ 		if path == "." {
+ 			return nil
+ 		}
+-		if checkpointExcluded(path) {
++		if checkpointExcluded(path) || tracker.buildOutputExcluded(path, entry.IsDir()) {
+ 			if checkpointRestoreExcluded(path) || !tracker.keeps(path, entry.IsDir()) {
+ 				if entry.IsDir() {
+ 					return fs.SkipDir
+@@ -287,6 +292,57 @@ type checkpointGitTracker struct {
+ 	indexes   map[string]*checkpointGitIndex
+ }
+ 
++func checkpointBuildOutputMarker(name string) []string {
++	switch name {
++	case "target":
++		return []string{"Cargo.toml", "pom.xml"}
++	case "build":
++		return []string{"build.gradle", "build.gradle.kts", "CMakeLists.txt"}
++	case "dist":
++		return []string{"package.json", "pyproject.toml"}
++	default:
++		return nil
++	}
++}
++
++func (t *checkpointGitTracker) buildOutputExcluded(rel string, isDir bool) bool {
++	if !isDir || !slices.Contains(checkpointBuildOutputNames, filepath.Base(rel)) {
++		return false
++	}
++	repoRel, ok := t.findRepo(pathpkg.Dir(filepath.ToSlash(rel)))
++	if !ok {
++		return false
++	}
++	dir := filepath.Join(t.root, filepath.FromSlash(rel))
++	for _, marker := range checkpointBuildOutputMarker(filepath.Base(rel)) {
++		if _, err := os.Stat(filepath.Join(filepath.Dir(dir), marker)); err == nil {
++			return t.ignored(repoRel, rel)
++		}
++	}
++	return false
++}
++
++func (t *checkpointGitTracker) ignored(repoRel, rel string) bool {
++	repoAbs := t.root
++	if repoRel != "." {
++		repoAbs = filepath.Join(t.root, filepath.FromSlash(repoRel))
++	}
++	ctx := t.ctx
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	cmdCtx, cancel := context.WithTimeout(ctx, checkpointGitIndexTimeout)
++	defer cancel()
++	repoFile := filepath.ToSlash(rel)
++	if repoRel != "." {
++		repoFile = strings.TrimPrefix(repoFile, repoRel+"/")
++	}
++	repoFile += "/"
++	cmd := exec.CommandContext(cmdCtx, "git", "-C", repoAbs, "-c", "safe.directory=*", "check-ignore", "-q", "--", repoFile)
++	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0")
++	return cmd.Run() == nil
++}
++
+ func (t *checkpointGitTracker) keeps(rel string, isDir bool) bool {
+ 	repoRel, ok := t.findRepo(pathpkg.Dir(filepath.ToSlash(rel)))
+ 	if !ok {
 diff --git a/internal/runtime/workspace_checkpoint_excluded_test.go b/internal/runtime/workspace_checkpoint_excluded_test.go
-index 3e4564f0c5..e28bd3b6eb 100644
+index 3e4564f0..06501fb0 100644
 --- a/internal/runtime/workspace_checkpoint_excluded_test.go
 +++ b/internal/runtime/workspace_checkpoint_excluded_test.go
 @@ -1,6 +1,11 @@
@@ -44,27 +113,28 @@ index 3e4564f0c5..e28bd3b6eb 100644
 +		{".turbo/cache/abc.tar.zst", true, false},
 +		{"web/.vite/deps/react.js", true, false},
 +		{"web/.parcel-cache/data", true, false},
-+		{"build/app.bin", true, false},
-+		{"web/dist/assets/app.js", true, false},
-+		{"rust/target/debug/app", true, false},
++		{"build/app.bin", false, false},
++		{"web/dist/assets/app.js", false, false},
++		{"rust/target/debug/app", false, false},
 +		{"builder/main.go", false, false},
 +		{"web/distribution/app.js", false, false},
 +		{"rust/target.txt", false, false},
  		{".cache2/file", false, false},
  		{"my_node_modules/a", false, false},
  		{"docs/.agentflow.md", false, false},
-@@ -31,7 +49,51 @@ func TestCheckpointExclusionNames(t *testing.T) {
+@@ -31,7 +49,62 @@ func TestCheckpointExclusionNames(t *testing.T) {
  }
  
  func TestCheckpointExcludedNamesDoNotAliasRestoreNames(t *testing.T) {
 -	if len(checkpointRestoreExcludedNames) != 1 || len(checkpointExcludedNames) != 6 {
-+	if len(checkpointRestoreExcludedNames) != 1 || len(checkpointExcludedNames) != 16 {
++	if len(checkpointRestoreExcludedNames) != 1 || len(checkpointExcludedNames) != 13 {
  		t.Fatalf("unexpected exclusion lists: restore=%v capture=%v", checkpointRestoreExcludedNames, checkpointExcludedNames)
  	}
  }
 +
 +func TestCheckpointBuildOutputsPreserveTrackedFiles(t *testing.T) {
-+	for _, dir := range []string{"build", "web/dist", "rust/target"} {
++	for _, tc := range []struct{ dir, marker string }{{"build", "build.gradle"}, {"web/dist", "package.json"}, {"rust/target", "Cargo.toml"}} {
++		dir, marker := tc.dir, tc.marker
 +		t.Run(dir, func(t *testing.T) {
 +			root := t.TempDir()
 +			git := func(args ...string) {
@@ -75,12 +145,22 @@ index 3e4564f0c5..e28bd3b6eb 100644
 +				}
 +			}
 +			git("init", "-q")
++			if err := os.MkdirAll(filepath.Join(root, filepath.Dir(dir)), 0o755); err != nil {
++				t.Fatal(err)
++			}
++			if err := os.WriteFile(filepath.Join(root, filepath.Dir(dir), marker), []byte("marker"), 0o644); err != nil {
++				t.Fatal(err)
++			}
++			if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte(filepath.Base(dir)+"/\n"), 0o644); err != nil {
++				t.Fatal(err)
++			}
 +			if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
 +				t.Fatal(err)
 +			}
 +			tracked := filepath.Join(dir, "tracked.txt")
 +			untracked := filepath.Join(dir, "generated.txt")
-+			for _, rel := range []string{tracked, untracked} {
++			ignored := filepath.Join(dir, "ignored.txt")
++			for _, rel := range []string{tracked, untracked, ignored} {
 +				if err := os.WriteFile(filepath.Join(root, rel), []byte("original"), 0o644); err != nil {
 +					t.Fatal(err)
 +				}
@@ -100,8 +180,8 @@ index 3e4564f0c5..e28bd3b6eb 100644
 +			if got, err := os.ReadFile(filepath.Join(dest, tracked)); err != nil || string(got) != "edited" {
 +				t.Fatalf("tracked build output = %q (%v), want edited", got, err)
 +			}
-+			if _, err := os.Stat(filepath.Join(dest, untracked)); !os.IsNotExist(err) {
-+				t.Fatalf("untracked build output should not be restored: %v", err)
++			if _, err := os.Stat(filepath.Join(dest, ignored)); !os.IsNotExist(err) {
++				t.Fatalf("ignored build output should not be restored: %v", err)
 +			}
 +		})
 +	}

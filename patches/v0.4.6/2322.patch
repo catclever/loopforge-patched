@@ -1,279 +1,201 @@
 Source: https://github.com/Tencent/LoopForge/pull/2322
-Base-commit: a2adde794f168bf34d628e85b0cd14b7cd34185c
-Source-commit: 5f4321ff9c0c7837c0b178dba9479fb3a5d5e486
-Backport: verified cleanly after the existing v0.4.6 upstream patches.
-
-diff --git a/internal/botinteraction/cards.go b/internal/botinteraction/cards.go
-index 7c94f02a2a..1e304175ea 100644
---- a/internal/botinteraction/cards.go
-+++ b/internal/botinteraction/cards.go
-@@ -116,6 +116,19 @@ func (s *Service) QueueNotificationCard(ctx context.Context, bot domain.Notifica
- 	if !ok {
- 		return ErrCardExpired
- 	}
-+	if notificationCardIssue(content) == "未关联需求" {
-+		if issueID := func() string {
-+			runs := map[string]domain.Run{}
-+			for _, candidate := range s.Store.Runs() {
-+				runs[candidate.ID] = candidate
-+			}
-+			return repo.ResolveIssueIDForRun(runs, s.Store.Tasks(), run.ID)
-+		}(); issueID != "" {
-+			if issue, found := s.Store.Issue(issueID); found {
-+				content = "需求：" + issue.Title + "\n" + content
-+			}
-+		}
-+	}
- 	card := notificationCard(run, item, actions, content)
- 	if detail := notificationCardDetails(run, item, content, detailsURL...); detail != "" {
- 		_, err := s.Store.EnqueueBotInteraction(domain.BotInteraction{ID: notificationInteractionID(bot.ID, "notification_details", item), BotID: bot.ID, Action: "notification_details", DeliveryID: item.ID, Content: detail}, item.TargetType, item.TargetID)
-diff --git a/internal/repo/notifications.go b/internal/repo/notifications.go
-index 14579ae4fe..11025aa03a 100644
---- a/internal/repo/notifications.go
-+++ b/internal/repo/notifications.go
-@@ -554,8 +554,8 @@ func (r *NotificationsRepo) enqueueRunNotifications(tx *gorm.DB, run domain.Run,
- 				continue
- 			}
- 			values := map[string]string{"project": r.notificationProjectName(tx, projectID), "workflow": run.WorkflowSnapshot.Name, "node": node.Name, "input": run.Input, "status": notificationStatus(trigger, labelPrefix, lang), "issue.title": lang.Text("未关联需求", "No linked requirement")}
--			if run.ExecutionContext.IssueID != "" {
--				if issue, ok := r.issues.issueInTx(tx, run.ExecutionContext.IssueID); ok && issue.ProjectID == projectID {
-+			if issueID := ResolveIssueIDInTx(tx, run); issueID != "" {
-+				if issue, ok := r.issues.issueInTx(tx, issueID); ok && issue.ProjectID == projectID {
- 					values["issue.title"] = issue.Title
- 					values["issue.id"] = issue.ID
- 				}
-@@ -698,8 +698,8 @@ func (r *NotificationsRepo) enqueueOriginNotification(tx *gorm.DB, run domain.Ru
- 		trigger = runTrigger
- 	}
- 	values := map[string]string{"project": r.notificationProjectName(tx, projectID), "workflow": workflowName, "node": node.Name, "input": run.Input, "status": notificationStatus(trigger, lang.Text("节点", "Node"), lang), "issue.title": lang.Text("未关联需求", "No linked requirement"), "error": event.Message}
--	if run.ExecutionContext.IssueID != "" {
--		if issue, ok := r.issues.issueInTx(tx, run.ExecutionContext.IssueID); ok && issue.ProjectID == projectID {
-+	if issueID := ResolveIssueIDInTx(tx, run); issueID != "" {
-+		if issue, ok := r.issues.issueInTx(tx, issueID); ok && issue.ProjectID == projectID {
- 			values["issue.title"], values["issue.id"] = issue.Title, issue.ID
- 		}
- 	}
-diff --git a/internal/repo/run_issue_resolver.go b/internal/repo/run_issue_resolver.go
-new file mode 100644
-index 0000000000..5010e93c97
---- /dev/null
-+++ b/internal/repo/run_issue_resolver.go
-@@ -0,0 +1,63 @@
-+package repo
-+
-+import (
-+	"agentflow/internal/domain"
-+	"gorm.io/gorm"
-+	"strings"
-+)
-+
-+// ResolveIssueIDForRun follows a run's parent chain to recover the linked issue.
-+// The current run's execution context and task take precedence at every level.
-+func ResolveIssueIDForRun(runs map[string]domain.Run, tasks []domain.Task, runID string) string {
-+	taskIssue := make(map[string]string, len(tasks))
-+	for _, task := range tasks {
-+		if task.RunID != "" && task.IssueID != "" {
-+			taskIssue[task.RunID] = task.IssueID
-+		}
-+	}
-+	seen := map[string]bool{}
-+	for id := strings.TrimSpace(runID); id != "" && !seen[id]; {
-+		seen[id] = true
-+		run, ok := runs[id]
-+		if !ok {
-+			break
-+		}
-+		if issue := strings.TrimSpace(run.ExecutionContext.IssueID); issue != "" {
-+			return issue
-+		}
-+		if issue := strings.TrimSpace(taskIssue[id]); issue != "" {
-+			return issue
-+		}
-+		id = strings.TrimSpace(run.ExecutionContext.ParentRunID)
-+	}
-+	return ""
-+}
-+
-+// ResolveIssueIDInTx is the notification path equivalent using the current transaction.
-+func ResolveIssueIDInTx(tx *gorm.DB, run domain.Run) string {
-+	id := run.ID
-+	seen := map[string]bool{}
-+	for id != "" && !seen[id] {
-+		seen[id] = true
-+		if run.ExecutionContext.IssueID != "" {
-+			return run.ExecutionContext.IssueID
-+		}
-+		var task taskRow
-+		if err := tx.Where("run_id = ?", id).Order("created_at DESC").First(&task).Error; err == nil {
-+			if task.IssueID != "" {
-+				return task.IssueID
-+			}
-+		}
-+		parent := run.ExecutionContext.ParentRunID
-+		if parent == "" {
-+			break
-+		}
-+		row, ok := takeRun(tx, parent)
-+		if !ok {
-+			break
-+		}
-+		run = runFromRow(row)
-+		id = parent
-+	}
-+	return ""
-+}
-diff --git a/internal/repo/run_issue_resolver_test.go b/internal/repo/run_issue_resolver_test.go
-new file mode 100644
-index 0000000000..526d630f6a
---- /dev/null
-+++ b/internal/repo/run_issue_resolver_test.go
-@@ -0,0 +1,24 @@
-+package repo
-+
-+import (
-+	"agentflow/internal/domain"
-+	"testing"
-+)
-+
-+func TestResolveIssueIDForRunParentChainAndCycle(t *testing.T) {
-+	runs := map[string]domain.Run{
-+		"child":  {ID: "child", ExecutionContext: domain.TelemetryContext{ParentRunID: "parent"}},
-+		"parent": {ID: "parent", ExecutionContext: domain.TelemetryContext{ParentRunID: "root"}},
-+		"root":   {ID: "root", ExecutionContext: domain.TelemetryContext{IssueID: "issue-root", ParentRunID: "child"}},
-+	}
-+	if got := ResolveIssueIDForRun(runs, nil, "child"); got != "issue-root" {
-+		t.Fatalf("got %q", got)
-+	}
-+	runs["root"] = domain.Run{ID: "root", ExecutionContext: domain.TelemetryContext{ParentRunID: "child"}}
-+	if got := ResolveIssueIDForRun(runs, []domain.Task{{RunID: "parent", IssueID: "issue-task"}}, "child"); got != "issue-task" {
-+		t.Fatalf("task got %q", got)
-+	}
-+	if got := ResolveIssueIDForRun(runs, nil, "child"); got != "" {
-+		t.Fatalf("cycle got %q", got)
-+	}
-+}
+Source-commit: 657adfd9a607d9401394d5e3411d2b0ecb0af2ac
 diff --git a/web/app/approvals.js b/web/app/approvals.js
-index b21644ba7e..56f6af17f8 100644
+index 56f6af17..87d9056f 100644
 --- a/web/app/approvals.js
 +++ b/web/app/approvals.js
-@@ -418,6 +418,7 @@ function bindApprovalReminders(){
-   setInterval(()=>void checkApprovalReminders(),60000);
+@@ -758,7 +758,7 @@ function approvalRunTimestamp(run){
+   const values=[run?.updatedAt,run?.createdAt,run?.startedAt].map(v=>Date.parse(v||'')).filter(Number.isFinite);
+   return values.length?Math.max(...values):0;
  }
- function humanDecisionPanelHTML(runId,nodeId,nr,node,nodes,run=cachedRun(runId)){
-+  if(run?._approvalHistorical)return `<div class="approval-history-notice" data-i18n-data>历史（已被更新 Run 取代），已禁用直接审批操作。展开需求运行记录后再确认。</div>`;
-   if(run?.status==='queued')return '';
-   if(run&&!run.pauseRequested&&runRecoveryKind(nr))return failedNodeRecoveryCalloutHTML(runId,node||{id:nodeId},nr,{run});
-   const field=isScriptWorkflowNode(node)?'':humanContextFieldHTML(nr?.gateResult?.actionRequired||nr?.gateResult?.findings?.length||node?.taskPrompt);
-@@ -753,6 +754,38 @@ function bindWaitingActions(root){
-   bindPausedResumeActions(root);
-   root.querySelectorAll('[data-refresh-run-sop]').forEach(b=>b.onclick=()=>refreshRunSOP(b.dataset.refreshRunSop));
- }
-+function approvalRunTimestamp(run){
-+  const values=[run?.updatedAt,run?.createdAt,run?.startedAt].map(v=>Date.parse(v||'')).filter(Number.isFinite);
-+  return values.length?Math.max(...values):0;
-+}
-+function approvalIssueId(run){return issueIdForRun(run?.id)||null}
-+// Keep one effective attempt per run/node and mark older waiting runs when a newer
-+// run for the same issue is present. Missing timestamps are left current to avoid
-+// falsely disabling an otherwise valid approval.
-+function classifyApprovalRuns(items){
-+  const dedup=new Map();
-+  for(const run of items||[]){
-+    const nodeId=waitingNodeId(run); if(!nodeId)continue;
-+    const key=`${run.id}::${nodeId}`;
-+    const attempt=Number(run.nodes?.[nodeId]?.attempt||0),rework=Number(run.nodes?.[nodeId]?.reworkCount||0);
-+    const previous=dedup.get(key);
-+    if(!previous||attempt>previous._approvalAttempt||(attempt===previous._approvalAttempt&&rework>previous._approvalRework)){
-+      run._approvalAttempt=attempt;run._approvalRework=rework;dedup.set(key,run);
-+    }
+-function approvalIssueId(run){return issueIdForRun(run?.id)||null}
++function approvalIssueId(run){return run?.executionContext?.issueId||issueIdForRun(run?.id)||null}
+ // Keep one effective attempt per run/node and mark older waiting runs when a newer
+ // run for the same issue is present. Missing timestamps are left current to avoid
+ // falsely disabling an otherwise valid approval.
+@@ -776,8 +776,14 @@ function classifyApprovalRuns(items){
+   const effective=[...dedup.values()], newest=new Map();
+   for(const run of effective){const issueId=approvalIssueId(run);if(!issueId)continue;const ts=approvalRunTimestamp(run);if(ts>(newest.get(issueId)||0))newest.set(issueId,ts)}
+   const byId=new Map(effective.map(run=>[run.id,run]));
+-  const related=(a,b)=>{let current=a,seen=new Set();while(current&&!seen.has(current.id)){seen.add(current.id);const parent=current.executionContext?.parentRunId;if(!parent)return false;if(parent===b.id)return true;current=byId.get(parent)}return false};
+-  for(const run of effective){const issueId=approvalIssueId(run),ts=approvalRunTimestamp(run);let historical=!!issueId&&ts>0&&ts<newest.get(issueId);if(historical){for(const other of effective){if(other!==run&&approvalIssueId(other)===issueId&&(related(run,other)||related(other,run))){historical=false;break}}}run._approvalIssueId=issueId;run._approvalHistorical=historical;}
++  // A timestamp alone cannot establish replacement: two independent LOOPs may
++  // legitimately wait for approval for the same requirement.  Only an explicit
++  // supersession marker can hide the older card; parent/child runs remain live.
++  for(const run of effective){
++    const issueId=approvalIssueId(run),replacement=run.supersededByRunId||run.executionContext?.supersededByRunId;
++    run._approvalIssueId=issueId;
++    run._approvalHistorical=!!replacement&&byId.has(replacement);
 +  }
-+  const effective=[...dedup.values()], newest=new Map();
-+  for(const run of effective){const issueId=approvalIssueId(run);if(!issueId)continue;const ts=approvalRunTimestamp(run);if(ts>(newest.get(issueId)||0))newest.set(issueId,ts)}
-+  const byId=new Map(effective.map(run=>[run.id,run]));
-+  const related=(a,b)=>{let current=a,seen=new Set();while(current&&!seen.has(current.id)){seen.add(current.id);const parent=current.executionContext?.parentRunId;if(!parent)return false;if(parent===b.id)return true;current=byId.get(parent)}return false};
-+  for(const run of effective){const issueId=approvalIssueId(run),ts=approvalRunTimestamp(run);let historical=!!issueId&&ts>0&&ts<newest.get(issueId);if(historical){for(const other of effective){if(other!==run&&approvalIssueId(other)===issueId&&(related(run,other)||related(other,run))){historical=false;break}}}run._approvalIssueId=issueId;run._approvalHistorical=historical;}
-+  return effective;
-+}
-+function approvalGroupLabel(issueId){
-+  if(!issueId)return '未关联需求';
-+  const issue=(state.data.issues||[]).find(i=>i.id===issueId);
-+  return issue?.title||issueId;
-+}
-+
- function approvalItems(){
-   const waiting=scopedRuns((state.data.runs||[]).filter(r=>{
-     if(r.status!=='waiting')return false;
-@@ -798,7 +831,7 @@ function approvalNodeDef(r){
-   return (r?.workflowSnapshot?.nodes||[]).find(n=>n.id===nodeId)||null;
+   return effective;
  }
- function approvalSelectable(r){
--  if(!r||r.status!=='waiting'||!runAcceptsApproval(r))return false;
-+  if(!r||r._approvalHistorical||r.status!=='waiting'||!runAcceptsApproval(r))return false;
-   const nodeId=waitingNodeId(r),nr=r.nodes?.[nodeId];
-   if(nodeDecisionBlock(r,nodeId))return false;
-   return !!nodeId&&nr?.status==='waiting_approval'&&!turnsExhausted(nr)&&!runRecoveryKind(nr);
-@@ -901,7 +934,7 @@ function bindApprovalBatch(){
+ function approvalGroupLabel(issueId){
+@@ -806,7 +812,7 @@ function approvalItems(){
+   });
+ }
+ // /api/bootstrap 不带 runs，首屏单独拉一次，否则徽标要等进了「待我确认」才出现。
+-async function preloadApprovalBadge(){try{const runs=await api('/api/runs',{silent:true});if(Array.isArray(runs)){state.data.runs=runs;updateApprovalBadge()}}catch{}}
++async function preloadApprovalBadge(){try{const runs=await api('/api/runs',{silent:true});if(Array.isArray(runs)){state.data.runs=mergeRunList(runs);updateApprovalBadge();if(state.currentView==='approvals')await renderApprovals(true)}}catch{}}
+ async function cancelRunFlow(runId){
+   if(!await afConfirm({title:'取消流程确认',message:'确定取消该流程？取消后将不再出现在待我确认列表，对应需求可重新派发。',confirmText:'确认取消',isDanger:true}))return;
+   try{await api(`/api/runs/${encodeURIComponent(runId)}/cancel`,{method:'POST'});toast('流程已取消','ok');await renderApprovals()}catch(e){toast(e.message,'err')}
+@@ -934,7 +940,7 @@ function bindApprovalBatch(){
  // only the card shell changes here; #approvalsView CSS reorders their buttons.
  function approvalCardHTML(r){
    const nodeId=waitingNodeId(r),node=r.workflowSnapshot?.nodes?.find(n=>n.id===nodeId);
--  const task=(state.data.tasks||[]).find(t=>t.runId===r.id),issue=task&&(state.data.issues||[]).find(i=>i.id===task.issueId);
-+  const issue=(state.data.issues||[]).find(i=>i.id===issueIdForRun(r.id));
+-  const issue=(state.data.issues||[]).find(i=>i.id===issueIdForRun(r.id));
++  const issue=(state.data.issues||[]).find(i=>i.id===approvalIssueId(r));
    const alignRun=r.workflowId==='scheduled-baseline-align'||r.workflowSnapshot?.id==='scheduled-baseline-align';
    const repoName=r.repository?.name;
    const title=alignRun
-@@ -913,11 +946,12 @@ function approvalCardHTML(r){
-   const sep='<span class="ap-sep" aria-hidden="true">·</span>';
-   const sideButton=issue?`<button class="button ghost small" data-open-issue="${escapeHTML(issue.id)}">打开需求</button>`:`<button class="button ghost small" data-open-logs="${escapeHTML(r.id)}">${alignRun?'查看对齐详情':'排查日志'}</button>`;
-   const more=canDecideRun(r)?`<div class="ap-more"><button type="button" class="ap-more-toggle" data-ap-more title="更多操作" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false">${huiIcon('more-horizontal')}</button><div class="ap-more-menu" role="menu" hidden><button type="button" class="ap-menu-item danger" role="menuitem" data-cancel-run="${escapeHTML(r.id)}">${huiIcon('close')}<span>取消流程</span></button></div></div>`:'';
-+  const historyLabel=r._approvalHistorical?'历史（已被更新 Run 取代）':'';
-   const decision=r.pauseRequested?(canDecideRun(r)?pausedRunPanelHTML(r):humanDecisionPanelHTML(r.id,nodeId,r.nodes?.[nodeId],node,r.workflowSnapshot?.nodes||[],r)):humanDecisionPanelHTML(r.id,nodeId,r.nodes?.[nodeId],node,r.workflowSnapshot?.nodes||[],r);
-   const overdue=approvalOverdue(r,nodeId);
-   const noteKey=`${approvalKey(r.id,nodeId)}:${r.nodes?.[nodeId]?.attempt??0}:${r.pauseRequested?'paused':'waiting'}`;
-   const stepName=workflowStepDisplayName(r.workflowSnapshot,node);
--  return `<div class="ap-card${approvalSelectable(r)&&approvalSelection().has(approvalKey(r.id,waitingNodeId(r)))?' is-selected':''}" data-ap-note-key="${escapeHTML(noteKey)}"><div class="ap-card-head">${approvalSelectBoxHTML(r)}<div class="ap-main"><div class="ap-head"><b ${titleAttribute}>${escapeHTML(title)}</b>${approvalStatusBadgeHTML(r.pauseRequested)}</div><div class="ap-meta">${keyHTML}${sep}${approvalStepMetaHTML(r.pauseRequested,stepName)}${sep}<span${overdue?' class="approval-overdue"':''} data-i18n-data>${waitingForText(r,nodeId)}</span></div></div><div class="ap-side">${sideButton}${!r.pauseRequested?refreshRunSOPButtonHTML(r):''}${more}</div></div>${decision?`<div class="ap-body">${decision}</div>`:''}</div>`;
-+  return `<div class="ap-card${r._approvalHistorical?' is-history':''}${approvalSelectable(r)&&approvalSelection().has(approvalKey(r.id,waitingNodeId(r)))?' is-selected':''}" data-ap-note-key="${escapeHTML(noteKey)}"><div class="ap-card-head">${approvalSelectBoxHTML(r)}<div class="ap-main"><div class="ap-head"><b ${titleAttribute}>${escapeHTML(title)}</b>${approvalStatusBadgeHTML(r.pauseRequested)}</div><div class="ap-meta">${keyHTML}${sep}${approvalStepMetaHTML(r.pauseRequested,stepName)}${historyLabel?` ${sep}<span class="approval-history-label" data-i18n-data>${historyLabel}</span>`:''}${sep}<span${overdue?' class="approval-overdue"':''} data-i18n-data>${waitingForText(r,nodeId)}</span></div></div><div class="ap-side">${sideButton}${!r.pauseRequested?refreshRunSOPButtonHTML(r):''}${more}</div></div>${decision?`<div class="ap-body">${decision}</div>`:''}</div>`;
+@@ -983,7 +989,9 @@ function bindApprovalMoreMenus(host){
+   });
+   document.addEventListener('scroll',e=>{if(!(e.target instanceof Element&&e.target.closest('.ap-more-menu')))closeApprovalMoreMenus()},true);
  }
- function closeApprovalMoreMenus(except){
-   document.querySelectorAll('#approvalsView .ap-more.is-open').forEach(more=>{
-@@ -967,6 +1001,8 @@ async function renderApprovals(background=false){
++let approvalRenderTicket=0;
+ async function renderApprovals(background=false){
++  const renderTicket=++approvalRenderTicket;
+   if(!background){try{const ticket=issueSnapshotTicket(),[runs,tasks,issues]=await Promise.all([api('/api/runs'),api('/api/tasks'),api('/api/issues')]);applyIssueSnapshot(ticket,{runs,tasks,issues})}catch(e){toast(e.message,'err')}}
+   const items=(await Promise.all(approvalItems().map(async summary=>{
+     const cached=cachedRun(summary.id);
+@@ -995,12 +1003,13 @@ async function renderApprovals(background=false){
+       const full=await api(`/api/runs/${encodeURIComponent(summary.id)}`,{silent:true});
+       if(full?.id){
+         const index=(state.data.runs||[]).findIndex(r=>r.id===full.id);
+-        if(index>=0)state.data.runs[index]=full;
++        if(renderTicket===approvalRenderTicket&&index>=0)state.data.runs[index]={...state.data.runs[index],...full};
+         return full;
+       }
      }catch(e){}
      return summary;
    }))).filter(r=>r.status==='waiting');
-+  const classified=classifyApprovalRuns(items); classified.sort((a,b)=>(a._approvalIssueId||'').localeCompare(b._approvalIssueId||'')||approvalRunTimestamp(b)-approvalRunTimestamp(a));
-+  items.splice(0,items.length,...classified);
++  if(renderTicket!==approvalRenderTicket)return;
+   const classified=classifyApprovalRuns(items); classified.sort((a,b)=>(a._approvalIssueId||'').localeCompare(b._approvalIssueId||'')||approvalRunTimestamp(b)-approvalRunTimestamp(a));
+   items.splice(0,items.length,...classified);
    $('#approvalLiveState').classList.toggle('active',items.length>0);
-   const updated=$('#approvalLiveState [data-updated]');if(updated)updated.textContent=`更新于 ${new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}`;
-   updateApprovalBadge();
-@@ -985,7 +1021,9 @@ async function renderApprovals(background=false){
-       start:field.selectionStart,end:field.selectionEnd,direction:field.selectionDirection
-     });
-   });
--  host.innerHTML=items.map(approvalCardHTML).join('')||`<div class="approval-empty"><div class="empty-box"><span class="ap-empty-icon">${huiIcon('check')}</span><b>没有需要你拍板的需求</b><p>流程停在人工确认节点时会出现在这里。</p></div></div>`;
-+  let previousGroup='';
-+  const groupedHTML=items.map(run=>{const group=run._approvalIssueId||'__none__';const heading=group!==previousGroup?`<div class="approval-issue-group"><b data-i18n-data>需求：${escapeHTML(approvalGroupLabel(run._approvalIssueId))}</b></div>`:'';previousGroup=group;return heading+approvalCardHTML(run)}).join('');
-+  host.innerHTML=groupedHTML||`<div class="approval-empty"><div class="empty-box"><span class="ap-empty-icon">${huiIcon('check')}</span><b>没有需要你拍板的需求</b><p>流程停在人工确认节点时会出现在这里。</p></div></div>`;
-   host.querySelectorAll('[data-ap-note-key]').forEach(card=>{
-     const draft=drafts.get(card.dataset.apNoteKey);
-     const field=card.querySelector('[data-human-context]');
-diff --git a/web/app/issue-model.js b/web/app/issue-model.js
-index ce755cde1a..b55eb77e1b 100644
---- a/web/app/issue-model.js
-+++ b/web/app/issue-model.js
-@@ -358,8 +358,15 @@ function issueOutcome(i){
-   return{key:'idle',short:'未开始',title:'尚未执行',body:'触发后会按 LOOP 执行。未绑定仓库时会先确认绑定。'};
+diff --git a/web/approval_badge_test.js b/web/approval_badge_test.js
+index 5af7069d..f09945ca 100644
+--- a/web/approval_badge_test.js
++++ b/web/approval_badge_test.js
+@@ -13,7 +13,7 @@ function badgeContext(api) {
+   const badge = {hidden: true, textContent: ''};
+   const context = {badge, state: {currentUser: null, data: {runs: []}}, $: sel => sel === '#approvalNavBadge' ? badge : null, scopedRuns: r => r, api};
+   vm.createContext(context);
+-  for (const name of ['approvalItems', 'updateApprovalBadge', 'preloadApprovalBadge']) vm.runInContext(source(name), context);
++  for (const name of ['mergeRunList', 'approvalItems', 'updateApprovalBadge', 'preloadApprovalBadge']) vm.runInContext(source(name), context);
+   return context;
  }
- function issueIdForRun(runId){
--  const run=(state.data.runs||[]).find(r=>r.id===runId)||(state.activeRun?.id===runId?state.activeRun:null);
--  return run?.executionContext?.issueId||(state.data.tasks||[]).find(t=>t.runId===runId)?.issueId||null
-+  const runs=new Map((state.data.runs||[]).map(r=>[r.id,r]));
-+  if(state.activeRun?.id&&!runs.has(state.activeRun.id))runs.set(state.activeRun.id,state.activeRun);
-+  const seen=new Set(), tasks=state.data.tasks||[];
-+  let id=runId;
-+  while(id&&!seen.has(id)){seen.add(id);const run=runs.get(id);if(!run)break;
-+    const issueId=run.executionContext?.issueId||(tasks.find(t=>t.runId===id)?.issueId);if(issueId)return issueId;
-+    id=run.executionContext?.parentRunId;
-+  }
-+  return null;
- }
- function gongfengIssueClosed(i){
-   return String(i?.source||'').toLowerCase()==='gongfeng' && String(i?.externalRef?.externalState||'').toLowerCase()==='closed';
+ const waitingRun = {id: 'r1', status: 'waiting', workflowId: 'wf', nodes: {n: {status: 'waiting_approval'}}};
+diff --git a/webtest/tests/approval-issue90-race.test.mjs b/webtest/tests/approval-issue90-race.test.mjs
+new file mode 100644
+index 00000000..015a90e0
+--- /dev/null
++++ b/webtest/tests/approval-issue90-race.test.mjs
+@@ -0,0 +1,107 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { loadApp, settle } from '../lib/load-app.mjs';
++
++const summary = {id:'race-run',status:'waiting',workflowId:'review-flow',nodes:{review:{status:'waiting_approval'}}};
++const full = {...summary,executionContext:{issueId:'issue-90'},workflowSnapshot:{id:'review-flow',name:'Review',nodes:[{id:'review',name:'Review',type:'approval'}],edges:[]}};
++const issue = {id:'issue-90',title:'Issue 90',source:'manual'};
++const deferred = () => { let resolve; const promise=new Promise(r=>{resolve=r;}); return {promise,resolve}; };
++
++for (const order of ['detail-first','list-first']) {
++  test(`approval DOM survives concurrent lightweight list: ${order}`, async t => {
++    const app=await loadApp(); t.after(app.close);
++    const list=deferred(), detail=deferred();
++    app.router.get('/api/runs',()=>list.promise);
++    app.router.get('/api/runs/race-run',()=>detail.promise);
++    app.evaluate(`state.currentView='approvals';state.projectFilter='';state.currentUser={id:7};state.data.runs=[${JSON.stringify(summary)}];state.data.tasks=[];state.data.issues=[${JSON.stringify(issue)}]`);
++    const paint=app.evaluate('renderApprovals(true)');
++    const badge=app.evaluate('preloadApprovalBadge()');
++    if(order==='detail-first') {
++      detail.resolve(full); await paint;
++      assert.ok(app.document.querySelector('[data-open-issue="issue-90"]'));
++      list.resolve([summary]);
++    } else {
++      list.resolve([summary]); await settle(2); detail.resolve(full);
++    }
++    await Promise.all([paint,badge]);
++    assert.equal(app.evaluate("issueIdForRun('race-run')"),'issue-90');
++    assert.equal(app.evaluate('state.data.runs[0].workflowSnapshot.id'),'review-flow');
++    assert.ok(app.document.querySelector('#approvalList .ap-card [data-open-issue="issue-90"]'));
++    assert.match(app.document.querySelector('.approval-issue-group').textContent,/Issue 90/);
++    assert.doesNotMatch(app.document.querySelector('#approvalList').textContent,/未关联需求/);
++    // Ordinary foreground snapshots must also preserve details, and update list fields.
++    app.evaluate(`applyIssueSnapshot(issueSnapshotTicket(),{runs:[{...state.data.runs[0],status:'running'}]});applyIssueSnapshot(issueSnapshotTicket(),{runs:[${JSON.stringify(summary)}]})`);
++    assert.equal(app.evaluate("issueIdForRun('race-run')"),'issue-90');
++    assert.equal(app.evaluate('state.data.runs[0].status'),'waiting');
++    assert.ok(app.router.calls.every(call=>call.method==='GET'));
++  });
++}
++
++test('late badge data repaints an already empty approval DOM; unrelated runs stay unrelated', async t => {
++  const app=await loadApp(); t.after(app.close);
++  app.evaluate("state.currentView='approvals';state.projectFilter='';state.currentUser={id:7};state.data.runs=[];state.data.tasks=[];state.data.issues=[]");
++  await app.evaluate('renderApprovals(true)');
++  assert.equal(app.document.querySelector('#approvalList .ap-card'),null);
++  const orphan={...full,executionContext:{}};
++  app.router.get('/api/runs',[summary]);app.router.get('/api/runs/race-run',orphan);
++  await app.evaluate('preloadApprovalBadge()');
++  assert.match(app.document.querySelector('#approvalList .ap-key').textContent,/未关联需求/);
++  assert.ok(app.document.querySelector('#approvalList [data-open-logs="race-run"]'));
++  assert.equal(app.evaluate("issueIdForRun('race-run')"),null);
++  // Keep #2322's parent/task resolution and cycle protection intact.
++  app.evaluate(`state.data.runs=[{id:'parent',executionContext:{issueId:'issue-90'}},{id:'child',executionContext:{parentRunId:'parent'}}]`);
++  assert.equal(app.evaluate("issueIdForRun('child')"),'issue-90');
++  app.evaluate("state.data.runs=[{id:'orphan',executionContext:{parentRunId:'orphan'}}]");
++  assert.equal(app.evaluate("issueIdForRun('orphan')"),null);
++});
++
++test('older detail responses cannot overwrite a newer approval render or its run cache', async t => {
++  const app=await loadApp();t.after(app.close);
++  const old=deferred();let calls=0;
++  app.router.get('/api/runs/race-run',()=>++calls===1?old.promise:full);
++  app.evaluate(`state.projectFilter='';state.currentUser={id:7};state.data.runs=[${JSON.stringify(summary)}];state.data.tasks=[];state.data.issues=[${JSON.stringify(issue)}]`);
++  const first=app.evaluate('renderApprovals(true)');
++  await settle(2);
++  await app.evaluate('renderApprovals(true)');
++  old.resolve({...full,executionContext:{}});await first;
++  assert.equal(app.evaluate("issueIdForRun('race-run')"),'issue-90');
++  assert.ok(app.document.querySelector('#approvalList [data-open-issue="issue-90"]'));
++});
++
++test('parallel waiting LOOPs for one issue remain actionable', async t => {
++  const app = await loadApp();
++  t.after(app.close);
++  const result = app.evaluate(`(() => {
++    state.data.tasks=[{runId:'parallel-a',issueId:'issue-90'},{runId:'parallel-b',issueId:'issue-90'}];
++    const node={id:'review',status:'waiting_approval'};
++    const run=(id, createdAt)=>({id,status:'waiting',createdAt,workflowSnapshot:{nodes:[{id:'review',type:'approval'}]},nodes:{review:node}});
++    const classified=classifyApprovalRuns([run('parallel-a','2026-12-30T10:00:00Z'),run('parallel-b','2026-12-30T11:00:00Z')]);
++    return classified.map(r=>[r.id,r._approvalHistorical]);
++  })()`);
++  assert.deepEqual(result, [['parallel-a', false], ['parallel-b', false]]);
++});
++
++test('run list merge respects explicit clearing, membership, and run-local card association', async t => {
++  const app=await loadApp();t.after(app.close);
++  app.evaluate(`state.data.runs=[${JSON.stringify(full)}];state.data.tasks=[];state.data.issues=[${JSON.stringify(issue)}]`);
++  // Rendering a hydrated object is safe even while the global list is only a summary.
++  app.evaluate(`state.data.runs=[${JSON.stringify(summary)}]`);
++  assert.match(app.evaluate(`approvalCardHTML(${JSON.stringify(full)})`),/data-open-issue="issue-90"/);
++  assert.equal(app.evaluate(`approvalIssueId(${JSON.stringify(full)})`),'issue-90');
++  app.evaluate(`state.data.runs=[${JSON.stringify(full)}];applyIssueSnapshot(issueSnapshotTicket(),{runs:[{...state.data.runs[0],executionContext:null,workflowSnapshot:null}]})`);
++  assert.equal(app.evaluate("issueIdForRun('race-run')"),null);
++  app.evaluate('applyIssueSnapshot(issueSnapshotTicket(),{runs:[]})');
++  assert.equal(app.evaluate('state.data.runs.length'),0);
++});
++
++test('a stale unassociated card is replaced when late badge hydration succeeds', async t => {
++  const app=await loadApp();t.after(app.close);
++  app.evaluate(`state.currentView='approvals';state.projectFilter='';state.currentUser={id:7};state.data.runs=[${JSON.stringify(summary)}];state.data.tasks=[];state.data.issues=[${JSON.stringify(issue)}]`);
++  app.router.get('/api/runs/race-run',{error:'temporarily unavailable'},503);
++  await app.evaluate('renderApprovals(true)');
++  assert.match(app.document.querySelector('#approvalList .ap-key').textContent,/未关联需求/);
++  app.router.get('/api/runs',[summary]);app.router.get('/api/runs/race-run',full);
++  await app.evaluate('preloadApprovalBadge()');
++  assert.ok(app.document.querySelector('#approvalList [data-open-issue="issue-90"]'));
++  assert.doesNotMatch(app.document.querySelector('#approvalList').textContent,/未关联需求/);
++});
