@@ -1,22 +1,18 @@
 diff --git a/web/app/runs.js b/web/app/runs.js
-index 576bbf70..152a07ed 100644
+index a441cd31..152a07ed 100644
 --- a/web/app/runs.js
 +++ b/web/app/runs.js
-@@ -3995,14 +3995,14 @@ function artifactEditReason(artifact){
-   if((artifact?.size||artifact?.sizeBytes||artifact?.size_bytes||0)>ARTIFACT_PREVIEW_MAX_BYTES)return '内容超过 5 MiB 编辑上限，请下载后查看。';
-   return '';
+@@ -3997,12 +3997,12 @@ function artifactEditReason(artifact){
  }
--function confirmArtifactEditLeave(){
-+async function confirmArtifactEditLeave(){
+ async function confirmArtifactEditLeave(){
    if(!artifactEditState?.dirty)return true;
--  return window.confirm('当前有未保存修改，确定放弃并离开编辑吗？');
+-  return await afConfirm({title:'放弃编辑确认',message:'当前有未保存修改，确定放弃并离开编辑吗？',confirmText:'放弃修改',isDanger:true});
 +  return !!(await afConfirm({title:'放弃未保存修改',message:'当前有未保存修改，确定放弃并离开编辑吗？',danger:true,confirmText:'放弃修改'}));
  }
  function bindArtifactPreview(){
    const modal=$('#artifactModal');
--  modal.querySelector('.artifact-close').onclick=()=>{if(confirmArtifactEditLeave())modal.close()};
--  modal.addEventListener('cancel',e=>{if(!confirmArtifactEditLeave())e.preventDefault()});
-+  modal.querySelector('.artifact-close').onclick=async()=>{if(await confirmArtifactEditLeave())modal.close()};
+   modal.querySelector('.artifact-close').onclick=async()=>{if(await confirmArtifactEditLeave())modal.close()};
+-  modal.addEventListener('cancel',async e=>{e.preventDefault();if(await confirmArtifactEditLeave())modal.close()});
 +  modal.addEventListener('cancel',e=>{if(artifactEditState?.dirty){e.preventDefault();confirmArtifactEditLeave().then(ok=>{if(ok)modal.close()})}});
    modal.addEventListener('close',()=>{
      if(modal.open)return;
@@ -36,27 +32,20 @@ index 576bbf70..152a07ed 100644
    a.remove();
  }
  async function previewArtifact(run,artifactId,opener){
--  if(!confirmArtifactEditLeave())return;
+-  if(!(await confirmArtifactEditLeave()))return;
 +    if(!(await confirmArtifactEditLeave()))return;
    artifactEditState=null;
    const artifact=(run.artifacts||[]).find(a=>a.id===artifactId);
    if(!artifact)return;
-@@ -4291,7 +4293,7 @@ async function previewArtifact(run,artifactId,opener){
-         editor.focus();
-       }
-       host.querySelector('[data-edit-artifact]')?.addEventListener('click',()=>{editing=true;viewMode='source';renderModal()});
--      host.querySelector('[data-cancel-artifact-edit]')?.addEventListener('click',()=>{if(!confirmArtifactEditLeave())return; editing=false;draft=content;artifactEditState.dirty=false;renderModal()});
-+      host.querySelector('[data-cancel-artifact-edit]')?.addEventListener('click',async()=>{if(!(await confirmArtifactEditLeave()))return; editing=false;draft=content;artifactEditState.dirty=false;renderModal()});
-       host.querySelector('[data-save-artifact-edit]')?.addEventListener('click',async btn=>{
-         const text=host.querySelector('[data-artifact-editor]')?.value??draft;
-         btn.disabled=true;
 diff --git a/web/syntax_test.go b/web/syntax_test.go
-index a50c9107..27ce62e1 100644
+index c03e9bf5..27ce62e1 100644
 --- a/web/syntax_test.go
 +++ b/web/syntax_test.go
-@@ -2526,6 +2526,11 @@ const lfT = zh => zh;
+@@ -2525,8 +2525,12 @@ const relativeTime = () => '8 小时';
+ const lfT = zh => zh;
  const runs = {};
  const cachedRun = id => runs[id]||null;
+-const issueIdForRun = runId => (state.data.tasks||[]).find(t=>t.runId===runId)?.issueId || null;
  const state = {data:{tasks:[{runId:'run-1',issueId:'iss-1'}], issues:[{id:'iss-1',title:'移除多余分组标题',projectId:'p1',number:31}], projects:[{id:'p1',key:'AF'}], workflows:[]}};
 +// Keep the harness aligned with the production issue model used by approvalCardHTML.
 +const issueIdForRun = runId => {
