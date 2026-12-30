@@ -684,6 +684,43 @@ index c1f5b5d8..7e07908e 100644
  	saveCtx = WithConversationWorkspaceToken(saveCtx, saveToken, id)
  	e.conversationSaves.Store(saveToken, context.CancelFunc(cancel))
  	done := make(chan error, 1)
+diff --git a/internal/engine/conversation_workspace_save_test.go b/internal/engine/conversation_workspace_save_test.go
+index 51f0b88a..5e2ac99c 100644
+--- a/internal/engine/conversation_workspace_save_test.go
++++ b/internal/engine/conversation_workspace_save_test.go
+@@ -2,6 +2,7 @@ package engine
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"errors"
+ 	"os"
+ 	"path/filepath"
+@@ -26,6 +27,9 @@ func TestBackgroundWorkspaceSaveIsPreemptedByAnotherInstance(t *testing.T) {
+ 	var exporting atomic.Bool
+ 	transport := func(ctx context.Context, _ domain.Run, request domain.RunnerWorkspaceRequest) (domain.RunnerWorkspaceResponse, error) {
+ 		switch request.Operation {
++		case domain.RunnerWorkspaceOperationCheckpointCapabilities:
++			payload, _ := json.Marshal(domain.WorkspaceCheckpointTransfer{Protocol: 2, MaxArchive: 4 << 30, MaxExpanded: 16 << 30, MaxEntries: 500000})
++			return domain.RunnerWorkspaceResponse{Payload: payload}, nil
+ 		case domain.RunnerWorkspaceOperationCheckpointExport:
+ 			exporting.Store(true)
+ 			close(entered)
+diff --git a/internal/engine/transport_events_cases_test.go b/internal/engine/transport_events_cases_test.go
+index 6104ef60..c2d1f6f9 100644
+--- a/internal/engine/transport_events_cases_test.go
++++ b/internal/engine/transport_events_cases_test.go
+@@ -463,6 +463,10 @@ func TestLocalWorkspaceCheckpointMoreBranches(t *testing.T) {
+ }
+ 
+ func TestCheckpointStreamLegacyErrorsAndResponseMapping(t *testing.T) {
++	// This test specifically exercises unnegotiated legacy Runner fallback.
++	t.Setenv("AGENTFLOW_CHECKPOINT_MAX_COMPRESSED_BYTES", "536870912")
++	t.Setenv("AGENTFLOW_CHECKPOINT_MAX_TAR_BYTES", "2147483648")
++	t.Setenv("AGENTFLOW_CHECKPOINT_MAX_ENTRIES", "100000")
+ 	if err := workspaceCheckpointResponseError(domain.RunnerWorkspaceResponse{}); err != nil {
+ 		t.Fatal(err)
+ 	}
 diff --git a/internal/engine/workspace_checkpoint_manual.go b/internal/engine/workspace_checkpoint_manual.go
 new file mode 100644
 index 00000000..a3ae4f84
