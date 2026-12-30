@@ -1,10 +1,10 @@
 Source: https://github.com/catclever/LoopForge/pull/8
 Base-commit: 72b6e118a229927407857cdf12ed7fbaa166f418
-Source-commit: 0f83b0cba425c699cc6c4b4ed6f63ceb8d959b52
-Backport: unchanged frontend MVP diff; depends on fork PR #7.
+Source-commit: 5bc9146efd1121f487d653ffa6f844ec5ad1842a
+Backport: fork#8 artifact editor with in-app confirmation and harness fixture.
 
 diff --git a/web/app/runs.js b/web/app/runs.js
-index b4dc5c3d3..576bbf703 100644
+index b4dc5c3d..a441cd31 100644
 --- a/web/app/runs.js
 +++ b/web/app/runs.js
 @@ -3984,11 +3984,28 @@ function openRunEvalTarget(target,id){
@@ -22,15 +22,15 @@ index b4dc5c3d3..576bbf703 100644
 +  if((artifact?.size||artifact?.sizeBytes||artifact?.size_bytes||0)>ARTIFACT_PREVIEW_MAX_BYTES)return '内容超过 5 MiB 编辑上限，请下载后查看。';
 +  return '';
 +}
-+function confirmArtifactEditLeave(){
++async function confirmArtifactEditLeave(){
 +  if(!artifactEditState?.dirty)return true;
-+  return window.confirm('当前有未保存修改，确定放弃并离开编辑吗？');
++  return await afConfirm({title:'放弃编辑确认',message:'当前有未保存修改，确定放弃并离开编辑吗？',confirmText:'放弃修改',isDanger:true});
 +}
  function bindArtifactPreview(){
    const modal=$('#artifactModal');
 -  modal.querySelector('.artifact-close').onclick=()=>modal.close();
-+  modal.querySelector('.artifact-close').onclick=()=>{if(confirmArtifactEditLeave())modal.close()};
-+  modal.addEventListener('cancel',e=>{if(!confirmArtifactEditLeave())e.preventDefault()});
++  modal.querySelector('.artifact-close').onclick=async()=>{if(await confirmArtifactEditLeave())modal.close()};
++  modal.addEventListener('cancel',async e=>{e.preventDefault();if(await confirmArtifactEditLeave())modal.close()});
    modal.addEventListener('close',()=>{
      if(modal.open)return;
 +    artifactEditState=null;
@@ -41,7 +41,7 @@ index b4dc5c3d3..576bbf703 100644
    a.remove();
  }
  async function previewArtifact(run,artifactId,opener){
-+  if(!confirmArtifactEditLeave())return;
++  if(!(await confirmArtifactEditLeave()))return;
 +  artifactEditState=null;
    const artifact=(run.artifacts||[]).find(a=>a.id===artifactId);
    if(!artifact)return;
@@ -97,7 +97,7 @@ index b4dc5c3d3..576bbf703 100644
 +        editor.focus();
 +      }
 +      host.querySelector('[data-edit-artifact]')?.addEventListener('click',()=>{editing=true;viewMode='source';renderModal()});
-+      host.querySelector('[data-cancel-artifact-edit]')?.addEventListener('click',()=>{if(!confirmArtifactEditLeave())return; editing=false;draft=content;artifactEditState.dirty=false;renderModal()});
++      host.querySelector('[data-cancel-artifact-edit]')?.addEventListener('click',async()=>{if(!(await confirmArtifactEditLeave()))return; editing=false;draft=content;artifactEditState.dirty=false;renderModal()});
 +      host.querySelector('[data-save-artifact-edit]')?.addEventListener('click',async btn=>{
 +        const text=host.querySelector('[data-artifact-editor]')?.value??draft;
 +        btn.disabled=true;
@@ -120,7 +120,7 @@ index b4dc5c3d3..576bbf703 100644
        host.querySelector('[data-download-artifact]').onclick=()=>downloadArtifactFile(url,artifact);
  
 diff --git a/web/artifacts.css b/web/artifacts.css
-index 85da25c17..8659bd4da 100644
+index 85da25c1..8659bd4d 100644
 --- a/web/artifacts.css
 +++ b/web/artifacts.css
 @@ -115,3 +115,6 @@
@@ -130,8 +130,20 @@ index 85da25c17..8659bd4da 100644
 +.artifact-edit-body{padding:16px 24px}
 +.artifact-edit-textarea{display:block;width:100%;height:100%;min-height:0;resize:none;border:1px solid var(--line-strong);border-radius:8px;background:var(--bg-soft);color:var(--text);font:12px/1.7 var(--mono);padding:14px}
 +.artifact-edit-readonly{color:var(--muted-2);font-size:11px;max-width:280px}
+diff --git a/web/syntax_test.go b/web/syntax_test.go
+index a50c9107..c03e9bf5 100644
+--- a/web/syntax_test.go
++++ b/web/syntax_test.go
+@@ -2525,6 +2525,7 @@ const relativeTime = () => '8 小时';
+ const lfT = zh => zh;
+ const runs = {};
+ const cachedRun = id => runs[id]||null;
++const issueIdForRun = runId => (state.data.tasks||[]).find(t=>t.runId===runId)?.issueId || null;
+ const state = {data:{tasks:[{runId:'run-1',issueId:'iss-1'}], issues:[{id:'iss-1',title:'移除多余分组标题',projectId:'p1',number:31}], projects:[{id:'p1',key:'AF'}], workflows:[]}};
+ eval(code.slice(code.indexOf('function huiIcon('), code.indexOf('// stage.key alone is not enough')));
+ eval(code.slice(code.indexOf('function workflowDisplayName('), code.indexOf('function projectDefaultSOPField(')));
 diff --git a/webtest/tests/runs-actions.test.mjs b/webtest/tests/runs-actions.test.mjs
-index 28fdac21d..e06c76fe6 100644
+index 28fdac21..e06c76fe 100644
 --- a/webtest/tests/runs-actions.test.mjs
 +++ b/webtest/tests/runs-actions.test.mjs
 @@ -55,6 +55,10 @@ test('run helpers merge streams and format timing, output, logs, telemetry, prev
