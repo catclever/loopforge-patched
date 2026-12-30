@@ -38,6 +38,21 @@ For `v0.4.6`, the pinned sources are:
 
 Each patch records its sources and adaptations. Other release tags require separate compatibility checks.
 
+### Approval issue #90 race fix
+
+`fork/11.patch` preserves its existing artifact dialog baseline changes and adds the
+approval run hydration race fix. It preserves baseline fix `187197e8` and adds
+approval fix `d8342ba139bf0bdfee729ad444ba549b9c9a03b6` from
+`catclever/LoopForge` branch `fix/approval-issue90-race`. It is regenerated against
+the current pinned chain through fork#10: fork#8 already supplies async artifact
+confirmation and the issue resolver test stub, so those original fork#11 hunks
+are adapted to that context without changing the intended final files.
+Run list summaries retain omitted detail fields by id; late badge refreshes repaint
+the approval list, and superseded render requests cannot overwrite the latest DOM
+or detail cache. The #2322 parent-run issue resolver and approval permissions remain
+unchanged. Regression tests cover both response orders, DOM refresh, unrelated runs,
+parent lookup, explicit field clearing, and superseded detail responses.
+
 ## 1. Check Your Server Architecture
 
 Run on your deployment server:
