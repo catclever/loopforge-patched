@@ -28,6 +28,16 @@ for entry in $PRS; do
   read -r source number < <(parse_entry "$entry")
   repo=$UPSTREAM_REPO
   [[ $source == fork ]] && repo=$FORK_REPO
+  if [[ $source == fork ]]; then
+    patch_file="${PATCH_ROOT}/${TAG}/fork/${number}.patch"
+    label="fork PR #${number}"
+  else
+    patch_file="${PATCH_ROOT}/${TAG}/${number}.patch"
+    label="upstream PR #${number}"
+  fi
+  has_pinned=false
+  [[ -f "$patch_file" ]] && has_pinned=true
+
   info=$(gh api "repos/${repo}/pulls/${number}") || { echo "::error::Unable to query ${repo} PR #${number}" >&2; exit 1; }
   merged=$(jq -r .merged <<<"$info")
   state=$(jq -r .state <<<"$info")
@@ -39,18 +49,13 @@ for entry in $PRS; do
       continue
     fi
     echo "PR #${number} is merged upstream but not in ${TAG}; applying."
-  elif [[ $merged != true && $state != open ]]; then
-    echo "::error::PR #${number} from ${repo} was closed without merging!" >&2
+  elif [[ $merged != true && $state != open && $has_pinned != true ]]; then
+    echo "::error::PR #${number} from ${repo} was closed without merging and has no pinned patch!" >&2
     exit 1
+  elif [[ $merged != true && $state != open ]]; then
+    echo "PR #${number} from ${repo} is closed/unmerged; applying pinned patch."
   fi
 
-  if [[ $source == fork ]]; then
-    patch_file="${PATCH_ROOT}/${TAG}/fork/${number}.patch"
-    label="fork PR #${number}"
-  else
-    patch_file="${PATCH_ROOT}/${TAG}/${number}.patch"
-    label="upstream PR #${number}"
-  fi
   if [[ -f $patch_file ]]; then
     echo "Applying pinned ${label} patch ${patch_file}..."
     git apply --check "$patch_file" || { echo "::error::Patch check failed for ${label}; stopping to avoid duplicate or partial application." >&2; exit 1; }
