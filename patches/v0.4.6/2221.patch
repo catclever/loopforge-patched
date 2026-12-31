@@ -1,3 +1,7 @@
+Source: https://github.com/Tencent/LoopForge/pull/2221
+Source-commit: 3111ab2864dc6829ce121f5239560565bce98acd
+Base-commit: 86bcbcd7cc033f259ff92d69694b8f1561e48445
+
 diff --git a/internal/repo/models.go b/internal/repo/models.go
 index 68a600e..e42febc 100644
 --- a/internal/repo/models.go

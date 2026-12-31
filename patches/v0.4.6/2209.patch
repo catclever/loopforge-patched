@@ -1,3 +1,7 @@
+Source: https://github.com/Tencent/LoopForge/pull/2209
+Source-commit: afbe76295c2abb3abac16a9ca309bc98dd6568f9
+Base-commit: d648d89a97225a319d6bc458a2bf252781ef7201
+
 diff --git a/chatbot/src/useChat.js b/chatbot/src/useChat.js
 index b8e43859d4..573b3c7ec2 100644
 --- a/chatbot/src/useChat.js

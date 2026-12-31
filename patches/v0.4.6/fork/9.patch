@@ -1,3 +1,7 @@
+Source: https://github.com/catclever/LoopForge/pull/9
+Source-commit: 6422a4f672cb5c83b5ecaa1fc67b7fccb7e8b235
+Base-commit: 4db9cf71b6b2488518f6be576654c22142556e85
+
 diff --git a/docs/large-workspace-checkpoints.md b/docs/large-workspace-checkpoints.md
 new file mode 100644
 index 00000000..0529ef62

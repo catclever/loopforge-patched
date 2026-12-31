@@ -1,13 +1,14 @@
 Source: https://github.com/catclever/LoopForge/pull/8
 Base-commit: 72b6e118a229927407857cdf12ed7fbaa166f418
-Source-commit: 5bc9146efd1121f487d653ffa6f844ec5ad1842a
-Backport: fork#8 artifact editor with in-app confirmation and harness fixture.
+Source-commit: 22c4affc40848502859e6f29824855de9459f325
+Requires: fork/7.patch supplies backend artifact edit API/history and base preview UI.
+Backport: complete three-file frontend delta on the preceding pinned chain.
 
 diff --git a/web/app/runs.js b/web/app/runs.js
-index b4dc5c3d..a441cd31 100644
+index b4dc5c3..152a07e 100644
 --- a/web/app/runs.js
 +++ b/web/app/runs.js
-@@ -3984,11 +3984,28 @@ function openRunEvalTarget(target,id){
+@@ -3984,18 +3984,37 @@ function openRunEvalTarget(target,id){
  }
  
  let artifactPreviewRequest;
@@ -24,29 +25,39 @@ index b4dc5c3d..a441cd31 100644
 +}
 +async function confirmArtifactEditLeave(){
 +  if(!artifactEditState?.dirty)return true;
-+  return await afConfirm({title:'放弃编辑确认',message:'当前有未保存修改，确定放弃并离开编辑吗？',confirmText:'放弃修改',isDanger:true});
++  return !!(await afConfirm({title:'放弃未保存修改',message:'当前有未保存修改，确定放弃并离开编辑吗？',danger:true,confirmText:'放弃修改'}));
 +}
  function bindArtifactPreview(){
    const modal=$('#artifactModal');
 -  modal.querySelector('.artifact-close').onclick=()=>modal.close();
 +  modal.querySelector('.artifact-close').onclick=async()=>{if(await confirmArtifactEditLeave())modal.close()};
-+  modal.addEventListener('cancel',async e=>{e.preventDefault();if(await confirmArtifactEditLeave())modal.close()});
++  modal.addEventListener('cancel',e=>{if(artifactEditState?.dirty){e.preventDefault();confirmArtifactEditLeave().then(ok=>{if(ok)modal.close()})}});
    modal.addEventListener('close',()=>{
      if(modal.open)return;
 +    artifactEditState=null;
      artifactPreviewRequest?.abort();
      $('#artifactToastContainer').replaceChildren();
    });
-@@ -4128,6 +4145,8 @@ function downloadArtifactFile(url,artifact){
+   modal.addEventListener('pointerdown',e=>{
+     if(e.target!==modal)return;
+     const box=modal.getBoundingClientRect();
+-    if(e.clientX<box.left||e.clientX>box.right||e.clientY<box.top||e.clientY>box.bottom)modal.close();
++    if(e.clientX<box.left||e.clientX>box.right||e.clientY<box.top||e.clientY>box.bottom){
++      if(artifactEditState?.dirty){confirmArtifactEditLeave().then(ok=>{if(ok)modal.close()})}else modal.close();
++    }
+   });
+   modal.addEventListener('keydown',e=>{
+     if(e.key!=='Tab')return;
+@@ -4128,6 +4147,8 @@ function downloadArtifactFile(url,artifact){
    a.remove();
  }
  async function previewArtifact(run,artifactId,opener){
-+  if(!(await confirmArtifactEditLeave()))return;
++    if(!(await confirmArtifactEditLeave()))return;
 +  artifactEditState=null;
    const artifact=(run.artifacts||[]).find(a=>a.id===artifactId);
    if(!artifact)return;
    const host=$('#artifactPreview');
-@@ -4169,7 +4188,7 @@ async function previewArtifact(run,artifactId,opener){
+@@ -4169,7 +4190,7 @@ async function previewArtifact(run,artifactId,opener){
        })[res.status];
        throw new Error(String(details?.error||reason||`HTTP ${res.status}`));
      }
@@ -55,7 +66,7 @@ index b4dc5c3d..a441cd31 100644
      if(signal.aborted)return;
      if(artifactLooksBinary(content)){renderDownloadOnly('无法按文本显示，请下载后查看。');return}
      const isHtml=declaredHtml||isHTMLArtifact(artifact, content);
-@@ -4183,6 +4202,10 @@ async function previewArtifact(run,artifactId,opener){
+@@ -4183,6 +4204,10 @@ async function previewArtifact(run,artifactId,opener){
        iconEl.classList.toggle('is-html',isHtml);
      }
      let viewMode=canPreview?'preview':'source';
@@ -66,7 +77,7 @@ index b4dc5c3d..a441cd31 100644
      let viewport='desktop';
  
      function renderModal(){
-@@ -4201,7 +4224,9 @@ async function previewArtifact(run,artifactId,opener){
+@@ -4201,7 +4226,9 @@ async function previewArtifact(run,artifactId,opener){
            <button type="button" class="button quiet small${viewport==='mobile'?' is-active':''}" data-vp="mobile">手机</button>
          </div>
        `:'';
@@ -77,7 +88,7 @@ index b4dc5c3d..a441cd31 100644
          ? `<div class="artifact-body is-html-preview"><div class="req-proto-stage is-${viewport}"><iframe class="req-proto-frame artifact-html-preview" data-artifact-html title="${escapeHTML(artifact.name||artifact.path||lfT('HTML 交付物预览','HTML deliverable preview'))}"></iframe></div></div>`
          : (isMd&&viewMode==='preview'
            ? `<div class="artifact-body"><div class="markdown-body">${previewHTML}</div>${footerHTML}</div>`
-@@ -4217,6 +4242,9 @@ async function previewArtifact(run,artifactId,opener){
+@@ -4217,6 +4244,9 @@ async function previewArtifact(run,artifactId,opener){
              </div>
            </div>
            <div class="artifact-toolbar-right">
@@ -87,7 +98,7 @@ index b4dc5c3d..a441cd31 100644
              <button type="button" class="button ghost small" data-copy-artifact>📋 复制内容</button>
              <button type="button" class="button ghost small" data-download-artifact>⬇ 下载文件</button>
            </div>
-@@ -4257,6 +4285,31 @@ async function previewArtifact(run,artifactId,opener){
+@@ -4257,6 +4287,31 @@ async function previewArtifact(run,artifactId,opener){
          };
        });
  
@@ -119,3 +130,69 @@ index b4dc5c3d..a441cd31 100644
        host.querySelector('[data-copy-artifact]').onclick=()=>copyText(viewMode==='preview'&&isMd&&artReads.length?formatRunTextForCopy(content,artSummary,true):content, '产物内容已复制到剪贴板');
        host.querySelector('[data-download-artifact]').onclick=()=>downloadArtifactFile(url,artifact);
  
+diff --git a/web/artifacts.css b/web/artifacts.css
+index 85da25c..8659bd4 100644
+--- a/web/artifacts.css
++++ b/web/artifacts.css
+@@ -115,3 +115,6 @@
+ .md-code-copy:hover{background:rgba(255,255,255,.1);color:#fff}
+ .md-code-block pre{margin:0;padding:14px;overflow-x:auto;font:12px/1.65 var(--mono);color:#e6edf3;background:transparent;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
+ .md-code-block code{color:inherit;background:transparent}
++.artifact-edit-body{padding:16px 24px}
++.artifact-edit-textarea{display:block;width:100%;height:100%;min-height:0;resize:none;border:1px solid var(--line-strong);border-radius:8px;background:var(--bg-soft);color:var(--text);font:12px/1.7 var(--mono);padding:14px}
++.artifact-edit-readonly{color:var(--muted-2);font-size:11px;max-width:280px}
+diff --git a/webtest/tests/runs-actions.test.mjs b/webtest/tests/runs-actions.test.mjs
+index 28fdac2..e06c76f 100644
+--- a/webtest/tests/runs-actions.test.mjs
++++ b/webtest/tests/runs-actions.test.mjs
+@@ -55,6 +55,10 @@ test('run helpers merge streams and format timing, output, logs, telemetry, prev
+   app.router.get('/api/workflows', app.evaluate('structuredClone(state.data.workflows)'));
+   app.router.get('/api/agents', app.evaluate('structuredClone(state.data.agents)'));
+   app.router.get('/api/runs/run-x/artifacts/art-1', '# Report\\n\\n```js\\nconsole.log("ok")\\n```');
++  app.router.put('/api/runs/run-x/artifact-edit/art-1/content', ({body}) => ({
++    artifact: {id:'art-1',name:'report.md',path:'out/report.md',attempt:2,size:body.content.length,sha256:'newsha',mediaType:'text/markdown',canEdit:true,workspaceAvailable:true},
++    history_id:'history-1',previous_sha256:'abcdef',affected:'future_downstream_only',message:'仅影响之后新启动的下游节点'
++  }));
+   app.router.get('/api/runs/run-x/artifacts/art-zip', 'PK\u0003\u0004\u0000\u0000# not markdown');
+   app.router.get('/api/runs/run-x/artifacts/art-ndjson', '{"id":1}\n');
+   app.router.get('/api/runs/child-1', {
+@@ -191,6 +195,21 @@ test('run helpers merge streams and format timing, output, logs, telemetry, prev
+   const artifactModal = app.document.querySelector('#artifactModal');
+   assert.equal(artifactModal.open, true);
+   assert.match(app.document.querySelector('#artifactPreview').textContent, /Report/);
++  const editButton=artifactModal.querySelector('[data-edit-artifact]');
++  assert.ok(editButton, 'editable text artifact should expose edit action');
++  editButton.click();
++  const editor=artifactModal.querySelector('[data-artifact-editor]');
++  assert.ok(editor, 'edit mode should render textarea');
++  editor.value='# Updated'; editor.dispatchEvent(new app.window.Event('input',{bubbles:true}));
++  assert.ok(artifactModal.querySelector('[data-save-artifact-edit]'));
++  artifactModal.querySelector('[data-save-artifact-edit]').click();
++  for(let i=0;i<20&&!app.router.calls.some(c=>c.path.endsWith('/artifact-edit/art-1/content'));i++)await new Promise(resolve=>setTimeout(resolve,10));
++  await new Promise(resolve=>setTimeout(resolve,25));
++  const editCall=app.router.calls.find(c=>c.path.endsWith('/artifact-edit/art-1/content'));
++  assert.deepEqual(editCall.body,{base_sha256:'abcdef',content:'# Updated'});
++  assert.equal(editCall.body.base_sha256,'abcdef');
++  assert.equal(editCall.body.content,'# Updated');
++  artifactModal.querySelector('#artifactToastContainer')?.replaceChildren();
+   Object.defineProperty(app.window, 'isSecureContext', { value: true });
+   const copyArtifact = artifactModal.querySelector('[data-copy-artifact]');
+   await copyArtifact.onclick();
+@@ -206,7 +225,7 @@ test('run helpers merge streams and format timing, output, logs, telemetry, prev
+   copyArtifact.focus();
+   try {
+     await copyArtifact.onclick();
+-    assert.match(fallbackText, /# Report/);
++    assert.match(fallbackText, /# Updated/);
+     assert.equal(artifactModal.querySelector('textarea'), null);
+     assert.equal(app.document.activeElement, copyArtifact);
+   } finally {
+@@ -214,7 +233,7 @@ test('run helpers merge streams and format timing, output, logs, telemetry, prev
+     app.document.execCommand = execCommand;
+   }
+   app.document.querySelector('#artifactPreview [data-mode="source"]')?.click();
+-  assert.match(app.document.querySelector('#artifactPreview .artifact-content').textContent, /console\.log/);
++  assert.match(app.document.querySelector('#artifactPreview .artifact-content').textContent, /# Updated/);
+   const downloads = [];
+   const clickAnchor = app.window.HTMLAnchorElement.prototype.click;
+   app.window.HTMLAnchorElement.prototype.click = function () { downloads.push([this.getAttribute('href'), this.download]); };

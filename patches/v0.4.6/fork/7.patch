@@ -1,7 +1,7 @@
 Source: https://github.com/catclever/LoopForge/pull/7
 Base-commit: 1d244208afdf579796a27c664bcb3d1a0e5a0026
 Source-commit: bd9a4c12ff3916df9e4b3332ff0f8e5afee3d857
-Backport: full PR diff; adapt allModels context to preserve storageTransferRow and storageReclaimRow from fork PRs 3 and 4.
+Backport: backend/history subset of the recorded source; frontend runs.js/CSS/test delta is supplied by fork/8.patch; adapt allModels context to preserve storageTransferRow and storageReclaimRow from fork PRs 3 and 4.
 Requires: fork/1.patch; history-aware reclaim guard in fork/4.patch.
 
 diff --git a/artifact-edit-implementation-report.md b/artifact-edit-implementation-report.md

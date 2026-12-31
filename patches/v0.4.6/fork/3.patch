@@ -1,6 +1,6 @@
 Source: https://github.com/catclever/LoopForge/pull/3
 Base-commit: b0ca6f4b884d1bc887ff3f1194df235b0095378d
-Source-commit: f28824e4
+Source-commit: f28824e47bfc577276b8bbe89a1d77adc77a0ad6
 
 diff --git a/Makefile b/Makefile
 index c9a18d6f..8e65ee8f 100644

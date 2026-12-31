@@ -1,9 +1,170 @@
-Source: Tencent/LoopForge PR #2322 657adfd9
+Source: https://github.com/Tencent/LoopForge/pull/2322
+Base-commit: e66fbac189bbf11379da13cd62c5954df6e6687c
+Source-commit: 657adfd9a607d9401394d5e3411d2b0ecb0af2ac
+Backport: complete merge-base-to-head PR diff, all ten files; production unchanged. Normalize cross-VM test result with structuredClone for Node strict equality.
+
+diff --git a/internal/botinteraction/cards.go b/internal/botinteraction/cards.go
+index 7c94f02a..1e304175 100644
+--- a/internal/botinteraction/cards.go
++++ b/internal/botinteraction/cards.go
+@@ -116,6 +116,19 @@ func (s *Service) QueueNotificationCard(ctx context.Context, bot domain.Notifica
+ 	if !ok {
+ 		return ErrCardExpired
+ 	}
++	if notificationCardIssue(content) == "未关联需求" {
++		if issueID := func() string {
++			runs := map[string]domain.Run{}
++			for _, candidate := range s.Store.Runs() {
++				runs[candidate.ID] = candidate
++			}
++			return repo.ResolveIssueIDForRun(runs, s.Store.Tasks(), run.ID)
++		}(); issueID != "" {
++			if issue, found := s.Store.Issue(issueID); found {
++				content = "需求：" + issue.Title + "\n" + content
++			}
++		}
++	}
+ 	card := notificationCard(run, item, actions, content)
+ 	if detail := notificationCardDetails(run, item, content, detailsURL...); detail != "" {
+ 		_, err := s.Store.EnqueueBotInteraction(domain.BotInteraction{ID: notificationInteractionID(bot.ID, "notification_details", item), BotID: bot.ID, Action: "notification_details", DeliveryID: item.ID, Content: detail}, item.TargetType, item.TargetID)
+diff --git a/internal/repo/notifications.go b/internal/repo/notifications.go
+index 14579ae4..11025aa0 100644
+--- a/internal/repo/notifications.go
++++ b/internal/repo/notifications.go
+@@ -554,8 +554,8 @@ func (r *NotificationsRepo) enqueueRunNotifications(tx *gorm.DB, run domain.Run,
+ 				continue
+ 			}
+ 			values := map[string]string{"project": r.notificationProjectName(tx, projectID), "workflow": run.WorkflowSnapshot.Name, "node": node.Name, "input": run.Input, "status": notificationStatus(trigger, labelPrefix, lang), "issue.title": lang.Text("未关联需求", "No linked requirement")}
+-			if run.ExecutionContext.IssueID != "" {
+-				if issue, ok := r.issues.issueInTx(tx, run.ExecutionContext.IssueID); ok && issue.ProjectID == projectID {
++			if issueID := ResolveIssueIDInTx(tx, run); issueID != "" {
++				if issue, ok := r.issues.issueInTx(tx, issueID); ok && issue.ProjectID == projectID {
+ 					values["issue.title"] = issue.Title
+ 					values["issue.id"] = issue.ID
+ 				}
+@@ -698,8 +698,8 @@ func (r *NotificationsRepo) enqueueOriginNotification(tx *gorm.DB, run domain.Ru
+ 		trigger = runTrigger
+ 	}
+ 	values := map[string]string{"project": r.notificationProjectName(tx, projectID), "workflow": workflowName, "node": node.Name, "input": run.Input, "status": notificationStatus(trigger, lang.Text("节点", "Node"), lang), "issue.title": lang.Text("未关联需求", "No linked requirement"), "error": event.Message}
+-	if run.ExecutionContext.IssueID != "" {
+-		if issue, ok := r.issues.issueInTx(tx, run.ExecutionContext.IssueID); ok && issue.ProjectID == projectID {
++	if issueID := ResolveIssueIDInTx(tx, run); issueID != "" {
++		if issue, ok := r.issues.issueInTx(tx, issueID); ok && issue.ProjectID == projectID {
+ 			values["issue.title"], values["issue.id"] = issue.Title, issue.ID
+ 		}
+ 	}
+diff --git a/internal/repo/run_issue_resolver.go b/internal/repo/run_issue_resolver.go
+new file mode 100644
+index 00000000..5010e93c
+--- /dev/null
++++ b/internal/repo/run_issue_resolver.go
+@@ -0,0 +1,63 @@
++package repo
++
++import (
++	"agentflow/internal/domain"
++	"gorm.io/gorm"
++	"strings"
++)
++
++// ResolveIssueIDForRun follows a run's parent chain to recover the linked issue.
++// The current run's execution context and task take precedence at every level.
++func ResolveIssueIDForRun(runs map[string]domain.Run, tasks []domain.Task, runID string) string {
++	taskIssue := make(map[string]string, len(tasks))
++	for _, task := range tasks {
++		if task.RunID != "" && task.IssueID != "" {
++			taskIssue[task.RunID] = task.IssueID
++		}
++	}
++	seen := map[string]bool{}
++	for id := strings.TrimSpace(runID); id != "" && !seen[id]; {
++		seen[id] = true
++		run, ok := runs[id]
++		if !ok {
++			break
++		}
++		if issue := strings.TrimSpace(run.ExecutionContext.IssueID); issue != "" {
++			return issue
++		}
++		if issue := strings.TrimSpace(taskIssue[id]); issue != "" {
++			return issue
++		}
++		id = strings.TrimSpace(run.ExecutionContext.ParentRunID)
++	}
++	return ""
++}
++
++// ResolveIssueIDInTx is the notification path equivalent using the current transaction.
++func ResolveIssueIDInTx(tx *gorm.DB, run domain.Run) string {
++	id := run.ID
++	seen := map[string]bool{}
++	for id != "" && !seen[id] {
++		seen[id] = true
++		if run.ExecutionContext.IssueID != "" {
++			return run.ExecutionContext.IssueID
++		}
++		var task taskRow
++		if err := tx.Where("run_id = ?", id).Order("created_at DESC").First(&task).Error; err == nil {
++			if task.IssueID != "" {
++				return task.IssueID
++			}
++		}
++		parent := run.ExecutionContext.ParentRunID
++		if parent == "" {
++			break
++		}
++		row, ok := takeRun(tx, parent)
++		if !ok {
++			break
++		}
++		run = runFromRow(row)
++		id = parent
++	}
++	return ""
++}
+diff --git a/internal/repo/run_issue_resolver_test.go b/internal/repo/run_issue_resolver_test.go
+new file mode 100644
+index 00000000..526d630f
+--- /dev/null
++++ b/internal/repo/run_issue_resolver_test.go
+@@ -0,0 +1,24 @@
++package repo
++
++import (
++	"agentflow/internal/domain"
++	"testing"
++)
++
++func TestResolveIssueIDForRunParentChainAndCycle(t *testing.T) {
++	runs := map[string]domain.Run{
++		"child":  {ID: "child", ExecutionContext: domain.TelemetryContext{ParentRunID: "parent"}},
++		"parent": {ID: "parent", ExecutionContext: domain.TelemetryContext{ParentRunID: "root"}},
++		"root":   {ID: "root", ExecutionContext: domain.TelemetryContext{IssueID: "issue-root", ParentRunID: "child"}},
++	}
++	if got := ResolveIssueIDForRun(runs, nil, "child"); got != "issue-root" {
++		t.Fatalf("got %q", got)
++	}
++	runs["root"] = domain.Run{ID: "root", ExecutionContext: domain.TelemetryContext{ParentRunID: "child"}}
++	if got := ResolveIssueIDForRun(runs, []domain.Task{{RunID: "parent", IssueID: "issue-task"}}, "child"); got != "issue-task" {
++		t.Fatalf("task got %q", got)
++	}
++	if got := ResolveIssueIDForRun(runs, nil, "child"); got != "" {
++		t.Fatalf("cycle got %q", got)
++	}
++}
 diff --git a/web/app/approvals.js b/web/app/approvals.js
-index b21644ba..fdbceea0 100644
+index b21644ba..87d9056f 100644
 --- a/web/app/approvals.js
 +++ b/web/app/approvals.js
-@@ -753,6 +753,44 @@ function bindWaitingActions(root){
+@@ -418,6 +418,7 @@ function bindApprovalReminders(){
+   setInterval(()=>void checkApprovalReminders(),60000);
+ }
+ function humanDecisionPanelHTML(runId,nodeId,nr,node,nodes,run=cachedRun(runId)){
++  if(run?._approvalHistorical)return `<div class="approval-history-notice" data-i18n-data>历史（已被更新 Run 取代），已禁用直接审批操作。展开需求运行记录后再确认。</div>`;
+   if(run?.status==='queued')return '';
+   if(run&&!run.pauseRequested&&runRecoveryKind(nr))return failedNodeRecoveryCalloutHTML(runId,node||{id:nodeId},nr,{run});
+   const field=isScriptWorkflowNode(node)?'':humanContextFieldHTML(nr?.gateResult?.actionRequired||nr?.gateResult?.findings?.length||node?.taskPrompt);
+@@ -753,6 +754,44 @@ function bindWaitingActions(root){
    bindPausedResumeActions(root);
    root.querySelectorAll('[data-refresh-run-sop]').forEach(b=>b.onclick=()=>refreshRunSOP(b.dataset.refreshRunSop));
  }
@@ -48,7 +209,7 @@ index b21644ba..fdbceea0 100644
  function approvalItems(){
    const waiting=scopedRuns((state.data.runs||[]).filter(r=>{
      if(r.status!=='waiting')return false;
-@@ -773,7 +811,7 @@ function approvalItems(){
+@@ -773,7 +812,7 @@ function approvalItems(){
    });
  }
  // /api/bootstrap 不带 runs，首屏单独拉一次，否则徽标要等进了「待我确认」才出现。
@@ -57,7 +218,16 @@ index b21644ba..fdbceea0 100644
  async function cancelRunFlow(runId){
    if(!await afConfirm({title:'取消流程确认',message:'确定取消该流程？取消后将不再出现在待我确认列表，对应需求可重新派发。',confirmText:'确认取消',isDanger:true}))return;
    try{await api(`/api/runs/${encodeURIComponent(runId)}/cancel`,{method:'POST'});toast('流程已取消','ok');await renderApprovals()}catch(e){toast(e.message,'err')}
-@@ -901,7 +939,7 @@ function bindApprovalBatch(){
+@@ -798,7 +837,7 @@ function approvalNodeDef(r){
+   return (r?.workflowSnapshot?.nodes||[]).find(n=>n.id===nodeId)||null;
+ }
+ function approvalSelectable(r){
+-  if(!r||r.status!=='waiting'||!runAcceptsApproval(r))return false;
++  if(!r||r._approvalHistorical||r.status!=='waiting'||!runAcceptsApproval(r))return false;
+   const nodeId=waitingNodeId(r),nr=r.nodes?.[nodeId];
+   if(nodeDecisionBlock(r,nodeId))return false;
+   return !!nodeId&&nr?.status==='waiting_approval'&&!turnsExhausted(nr)&&!runRecoveryKind(nr);
+@@ -901,7 +940,7 @@ function bindApprovalBatch(){
  // only the card shell changes here; #approvalsView CSS reorders their buttons.
  function approvalCardHTML(r){
    const nodeId=waitingNodeId(r),node=r.workflowSnapshot?.nodes?.find(n=>n.id===nodeId);
@@ -66,7 +236,21 @@ index b21644ba..fdbceea0 100644
    const alignRun=r.workflowId==='scheduled-baseline-align'||r.workflowSnapshot?.id==='scheduled-baseline-align';
    const repoName=r.repository?.name;
    const title=alignRun
-@@ -949,7 +987,9 @@ function bindApprovalMoreMenus(host){
+@@ -913,11 +952,12 @@ function approvalCardHTML(r){
+   const sep='<span class="ap-sep" aria-hidden="true">·</span>';
+   const sideButton=issue?`<button class="button ghost small" data-open-issue="${escapeHTML(issue.id)}">打开需求</button>`:`<button class="button ghost small" data-open-logs="${escapeHTML(r.id)}">${alignRun?'查看对齐详情':'排查日志'}</button>`;
+   const more=canDecideRun(r)?`<div class="ap-more"><button type="button" class="ap-more-toggle" data-ap-more title="更多操作" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false">${huiIcon('more-horizontal')}</button><div class="ap-more-menu" role="menu" hidden><button type="button" class="ap-menu-item danger" role="menuitem" data-cancel-run="${escapeHTML(r.id)}">${huiIcon('close')}<span>取消流程</span></button></div></div>`:'';
++  const historyLabel=r._approvalHistorical?'历史（已被更新 Run 取代）':'';
+   const decision=r.pauseRequested?(canDecideRun(r)?pausedRunPanelHTML(r):humanDecisionPanelHTML(r.id,nodeId,r.nodes?.[nodeId],node,r.workflowSnapshot?.nodes||[],r)):humanDecisionPanelHTML(r.id,nodeId,r.nodes?.[nodeId],node,r.workflowSnapshot?.nodes||[],r);
+   const overdue=approvalOverdue(r,nodeId);
+   const noteKey=`${approvalKey(r.id,nodeId)}:${r.nodes?.[nodeId]?.attempt??0}:${r.pauseRequested?'paused':'waiting'}`;
+   const stepName=workflowStepDisplayName(r.workflowSnapshot,node);
+-  return `<div class="ap-card${approvalSelectable(r)&&approvalSelection().has(approvalKey(r.id,waitingNodeId(r)))?' is-selected':''}" data-ap-note-key="${escapeHTML(noteKey)}"><div class="ap-card-head">${approvalSelectBoxHTML(r)}<div class="ap-main"><div class="ap-head"><b ${titleAttribute}>${escapeHTML(title)}</b>${approvalStatusBadgeHTML(r.pauseRequested)}</div><div class="ap-meta">${keyHTML}${sep}${approvalStepMetaHTML(r.pauseRequested,stepName)}${sep}<span${overdue?' class="approval-overdue"':''} data-i18n-data>${waitingForText(r,nodeId)}</span></div></div><div class="ap-side">${sideButton}${!r.pauseRequested?refreshRunSOPButtonHTML(r):''}${more}</div></div>${decision?`<div class="ap-body">${decision}</div>`:''}</div>`;
++  return `<div class="ap-card${r._approvalHistorical?' is-history':''}${approvalSelectable(r)&&approvalSelection().has(approvalKey(r.id,waitingNodeId(r)))?' is-selected':''}" data-ap-note-key="${escapeHTML(noteKey)}"><div class="ap-card-head">${approvalSelectBoxHTML(r)}<div class="ap-main"><div class="ap-head"><b ${titleAttribute}>${escapeHTML(title)}</b>${approvalStatusBadgeHTML(r.pauseRequested)}</div><div class="ap-meta">${keyHTML}${sep}${approvalStepMetaHTML(r.pauseRequested,stepName)}${historyLabel?` ${sep}<span class="approval-history-label" data-i18n-data>${historyLabel}</span>`:''}${sep}<span${overdue?' class="approval-overdue"':''} data-i18n-data>${waitingForText(r,nodeId)}</span></div></div><div class="ap-side">${sideButton}${!r.pauseRequested?refreshRunSOPButtonHTML(r):''}${more}</div></div>${decision?`<div class="ap-body">${decision}</div>`:''}</div>`;
+ }
+ function closeApprovalMoreMenus(except){
+   document.querySelectorAll('#approvalsView .ap-more.is-open').forEach(more=>{
+@@ -949,7 +989,9 @@ function bindApprovalMoreMenus(host){
    });
    document.addEventListener('scroll',e=>{if(!(e.target instanceof Element&&e.target.closest('.ap-more-menu')))closeApprovalMoreMenus()},true);
  }
@@ -76,7 +260,7 @@ index b21644ba..fdbceea0 100644
    if(!background){try{const ticket=issueSnapshotTicket(),[runs,tasks,issues]=await Promise.all([api('/api/runs'),api('/api/tasks'),api('/api/issues')]);applyIssueSnapshot(ticket,{runs,tasks,issues})}catch(e){toast(e.message,'err')}}
    const items=(await Promise.all(approvalItems().map(async summary=>{
      const cached=cachedRun(summary.id);
-@@ -961,12 +1001,15 @@ async function renderApprovals(background=false){
+@@ -961,12 +1003,15 @@ async function renderApprovals(background=false){
        const full=await api(`/api/runs/${encodeURIComponent(summary.id)}`,{silent:true});
        if(full?.id){
          const index=(state.data.runs||[]).findIndex(r=>r.id===full.id);
@@ -93,8 +277,96 @@ index b21644ba..fdbceea0 100644
    $('#approvalLiveState').classList.toggle('active',items.length>0);
    const updated=$('#approvalLiveState [data-updated]');if(updated)updated.textContent=`更新于 ${new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}`;
    updateApprovalBadge();
-Source: https://github.com/Tencent/LoopForge/pull/2322
-Source-commit: 657adfd9a607d9401394d5e3411d2b0ecb0af2ac
+@@ -985,7 +1030,9 @@ async function renderApprovals(background=false){
+       start:field.selectionStart,end:field.selectionEnd,direction:field.selectionDirection
+     });
+   });
+-  host.innerHTML=items.map(approvalCardHTML).join('')||`<div class="approval-empty"><div class="empty-box"><span class="ap-empty-icon">${huiIcon('check')}</span><b>没有需要你拍板的需求</b><p>流程停在人工确认节点时会出现在这里。</p></div></div>`;
++  let previousGroup='';
++  const groupedHTML=items.map(run=>{const group=run._approvalIssueId||'__none__';const heading=group!==previousGroup?`<div class="approval-issue-group"><b data-i18n-data>需求：${escapeHTML(approvalGroupLabel(run._approvalIssueId))}</b></div>`:'';previousGroup=group;return heading+approvalCardHTML(run)}).join('');
++  host.innerHTML=groupedHTML||`<div class="approval-empty"><div class="empty-box"><span class="ap-empty-icon">${huiIcon('check')}</span><b>没有需要你拍板的需求</b><p>流程停在人工确认节点时会出现在这里。</p></div></div>`;
+   host.querySelectorAll('[data-ap-note-key]').forEach(card=>{
+     const draft=drafts.get(card.dataset.apNoteKey);
+     const field=card.querySelector('[data-human-context]');
+diff --git a/web/app/issue-model.js b/web/app/issue-model.js
+index ce755cde..b55eb77e 100644
+--- a/web/app/issue-model.js
++++ b/web/app/issue-model.js
+@@ -358,8 +358,15 @@ function issueOutcome(i){
+   return{key:'idle',short:'未开始',title:'尚未执行',body:'触发后会按 LOOP 执行。未绑定仓库时会先确认绑定。'};
+ }
+ function issueIdForRun(runId){
+-  const run=(state.data.runs||[]).find(r=>r.id===runId)||(state.activeRun?.id===runId?state.activeRun:null);
+-  return run?.executionContext?.issueId||(state.data.tasks||[]).find(t=>t.runId===runId)?.issueId||null
++  const runs=new Map((state.data.runs||[]).map(r=>[r.id,r]));
++  if(state.activeRun?.id&&!runs.has(state.activeRun.id))runs.set(state.activeRun.id,state.activeRun);
++  const seen=new Set(), tasks=state.data.tasks||[];
++  let id=runId;
++  while(id&&!seen.has(id)){seen.add(id);const run=runs.get(id);if(!run)break;
++    const issueId=run.executionContext?.issueId||(tasks.find(t=>t.runId===id)?.issueId);if(issueId)return issueId;
++    id=run.executionContext?.parentRunId;
++  }
++  return null;
+ }
+ function gongfengIssueClosed(i){
+   return String(i?.source||'').toLowerCase()==='gongfeng' && String(i?.externalRef?.externalState||'').toLowerCase()==='closed';
+diff --git a/web/app/issues.js b/web/app/issues.js
+index 28441828..066579f1 100644
+--- a/web/app/issues.js
++++ b/web/app/issues.js
+@@ -597,10 +597,16 @@ function issueRow(i){
+ // shown is dropped instead of bringing back an older (often empty) list.
+ let issueSnapshotIssued=0,issueSnapshotApplied=0;
+ function issueSnapshotTicket(){return ++issueSnapshotIssued}
++// List responses omit detail-only fields. Keep them by id while allowing explicit
++// values (including null) and current list membership/status to remain authoritative.
++function mergeRunList(runs){
++  const previous=new Map((state.data.runs||[]).map(run=>[run.id,run]));
++  return (runs||[]).map(run=>({...previous.get(run.id),...run}));
++}
+ function applyIssueSnapshot(ticket,data){
+   if(ticket<issueSnapshotApplied)return false;
+   issueSnapshotApplied=ticket;
+-  for(const [key,value] of Object.entries(data))state.data[key]=value??[];
++  for(const [key,value] of Object.entries(data))state.data[key]=key==='runs'?mergeRunList(value):value??[];
+   state.issueSnapshotReady=true;
+   state.issueSnapshotError='';
+   state.issueSnapshotAt=Date.now();
+diff --git a/web/approval_badge_test.js b/web/approval_badge_test.js
+index 5af7069d..f09945ca 100644
+--- a/web/approval_badge_test.js
++++ b/web/approval_badge_test.js
+@@ -13,7 +13,7 @@ function badgeContext(api) {
+   const badge = {hidden: true, textContent: ''};
+   const context = {badge, state: {currentUser: null, data: {runs: []}}, $: sel => sel === '#approvalNavBadge' ? badge : null, scopedRuns: r => r, api};
+   vm.createContext(context);
+-  for (const name of ['approvalItems', 'updateApprovalBadge', 'preloadApprovalBadge']) vm.runInContext(source(name), context);
++  for (const name of ['mergeRunList', 'approvalItems', 'updateApprovalBadge', 'preloadApprovalBadge']) vm.runInContext(source(name), context);
+   return context;
+ }
+ const waitingRun = {id: 'r1', status: 'waiting', workflowId: 'wf', nodes: {n: {status: 'waiting_approval'}}};
+diff --git a/web/syntax_test.go b/web/syntax_test.go
+index a50c9107..7ea74fae 100644
+--- a/web/syntax_test.go
++++ b/web/syntax_test.go
+@@ -2526,11 +2526,17 @@ const lfT = zh => zh;
+ const runs = {};
+ const cachedRun = id => runs[id]||null;
+ const state = {data:{tasks:[{runId:'run-1',issueId:'iss-1'}], issues:[{id:'iss-1',title:'移除多余分组标题',projectId:'p1',number:31}], projects:[{id:'p1',key:'AF'}], workflows:[]}};
++// Keep the harness aligned with the production issue model used by approvalCardHTML.
++const issueIdForRun = runId => {
++  const task = (state.data.tasks || []).find(t => t.runId === runId);
++  return task?.issueId || null;
++};
+ eval(code.slice(code.indexOf('function huiIcon('), code.indexOf('// stage.key alone is not enough')));
+ eval(code.slice(code.indexOf('function workflowDisplayName('), code.indexOf('function projectDefaultSOPField(')));
+ eval(code.slice(code.indexOf('function waitingNodeId('), code.indexOf('function failedNodeId(')));
+ eval(code.slice(code.indexOf('function runAcceptsApproval('), code.indexOf('function runRecoveryGuidance(')));
+ eval(code.slice(code.indexOf('function restoredSOPResumeNode('), code.indexOf('function approvalCalloutHTML(')));
++eval(code.slice(code.indexOf('function approvalIssueId('), code.indexOf('// Keep one effective attempt')));
+ eval(code.slice(code.indexOf('function approvalStatusBadgeHTML('), code.indexOf('function closeApprovalMoreMenus(')));
+ eval(code.slice(code.indexOf('function issueKeyFor('), code.indexOf('function issueMatchesQuery(')));
+ const between = (html, from, to) => html.slice(html.indexOf(from), html.indexOf(to, html.indexOf(from)));
 diff --git a/webtest/tests/approval-issue90-race.test.mjs b/webtest/tests/approval-issue90-race.test.mjs
 new file mode 100644
 index 00000000..015a90e0
@@ -181,7 +453,7 @@ index 00000000..015a90e0
 +    const classified=classifyApprovalRuns([run('parallel-a','2026-12-30T10:00:00Z'),run('parallel-b','2026-12-30T11:00:00Z')]);
 +    return classified.map(r=>[r.id,r._approvalHistorical]);
 +  })()`);
-+  assert.deepEqual(result, [['parallel-a', false], ['parallel-b', false]]);
++  assert.deepEqual(structuredClone(result), [['parallel-a', false], ['parallel-b', false]]);
 +});
 +
 +test('run list merge respects explicit clearing, membership, and run-local card association', async t => {
@@ -208,19 +480,3 @@ index 00000000..015a90e0
 +  assert.ok(app.document.querySelector('#approvalList [data-open-issue="issue-90"]'));
 +  assert.doesNotMatch(app.document.querySelector('#approvalList').textContent,/未关联需求/);
 +});
-diff --git a/web/syntax_test.go b/web/syntax_test.go
-index a50c9107..ee7d6a88 100644
---- a/web/syntax_test.go
-+++ b/web/syntax_test.go
-@@ -2525,6 +2525,11 @@ const relativeTime = () => '8 小时';
- const lfT = zh => zh;
- const runs = {};
- const cachedRun = id => runs[id]||null;
-+// Keep the harness aligned with the production issue model used by approvalCardHTML.
-+const issueIdForRun = runId => {
-+  const task = (state.data.tasks || []).find(t => t.runId === runId);
-+  return task?.issueId || null;
-+};
- const state = {data:{tasks:[{runId:'run-1',issueId:'iss-1'}], issues:[{id:'iss-1',title:'移除多余分组标题',projectId:'p1',number:31}], projects:[{id:'p1',key:'AF'}], workflows:[]}};
- eval(code.slice(code.indexOf('function huiIcon('), code.indexOf('// stage.key alone is not enough')));
- eval(code.slice(code.indexOf('function workflowDisplayName('), code.indexOf('function projectDefaultSOPField(')));

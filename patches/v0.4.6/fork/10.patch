@@ -1,3 +1,7 @@
+Source: https://github.com/catclever/LoopForge/pull/10
+Source-commit: 96acecf74e9da917a3c68112456bee3c9ffe8b85
+Base-commit: 4db9cf71b6b2488518f6be576654c22142556e85
+
 diff --git a/cmd/agentflow-storage/compact.go b/cmd/agentflow-storage/compact.go
 new file mode 100644
 index 00000000..879a06ae

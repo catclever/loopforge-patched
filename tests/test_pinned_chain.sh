@@ -24,4 +24,5 @@ while read -r kind number; do
   echo "PASS $kind#$number"
 done < <("$ROOT/scripts/apply-patches.sh" v0.4.6 "$PRS" "$ROOT/patches" --parse-only)
 git -C "$TEMP/source" diff --check
+node "$ROOT/tests/test_chain_semantics.mjs" "$TEMP/source"
 echo 'complete pinned chain passed'

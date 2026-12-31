@@ -1,5 +1,7 @@
 Source: https://github.com/Tencent/LoopForge/pull/2198
 Source-commit: e1e5f70ce5905418ddb7d1cf8b8a6cb8b50fc396
+Base-commit: d43ccdbf6b32482e06ce9867b3f9fd1308237ae0
+
 diff --git a/internal/runtime/workspace_checkpoint.go b/internal/runtime/workspace_checkpoint.go
 index f3564750..e710b88e 100644
 --- a/internal/runtime/workspace_checkpoint.go

@@ -1,3 +1,7 @@
+Source: https://github.com/Tencent/LoopForge/pull/2372
+Source-commit: 0e748cb8250e36fd7b9aece7a9ff57b4f45ca4b1
+Base-commit: d43ccdbf6b32482e06ce9867b3f9fd1308237ae0
+
 diff --git a/internal/engine/node_artifact_commit_test.go b/internal/engine/node_artifact_commit_test.go
 index 15320c007..64949e09d 100644
 --- a/internal/engine/node_artifact_commit_test.go

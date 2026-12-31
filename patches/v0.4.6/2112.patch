@@ -1,3 +1,7 @@
+Source: https://github.com/Tencent/LoopForge/pull/2112
+Source-commit: 0dd1c2ac283d1d2f42fefe10b14d9c82aaf8bb10
+Base-commit: d648d89a97225a319d6bc458a2bf252781ef7201
+
 diff --git a/internal/engine/node_execute.go b/internal/engine/node_execute.go
 index 99025b95d8..8a2406cdc3 100644
 --- a/internal/engine/node_execute.go

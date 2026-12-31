@@ -21,23 +21,20 @@ Build repository for compiling patched **official release** images of [`Tencent/
 The `prs` input defaults to the following ordered, space-separated list. Plain numbers refer to upstream `Tencent/LoopForge`; fork PRs use `fork#<number>` and are queried only from `catclever/LoopForge`:
 
 ```text
-2112 2163 2174 2198 2209 2221 2372 fork#1 fork#3 fork#4 2322 fork#7 fork#6 fork#8 2346 fork#9 fork#10
+2112 2163 2174 2198 2209 2221 2372 fork#1 fork#3 fork#4 2322 fork#7 fork#6 fork#8 2346 fork#9 fork#10 fork#11
 ```
 
-The fork additions stay contiguous because they depend on each other: `fork#1` (external checkpoint/artifact storage), `fork#3` (migration, validation and SQL payload retirement; depends on #1), then `fork#4` (manual checkpoint/artifact reclamation; depends on #3). `fork#7` (workspace artifact editing with history and restore) depends on #1 and requires the history reclaim guard in #4. `fork#6` (shared child owner workspace restore) is based directly on v0.4.6 and is appended independently after #7. `fork#8` (artifact text editing UI) depends on #7. `fork#9` (backend-aware bounded large checkpoints and manual checkpoint API) and `fork#10` (manual storage compact/optimize) are independent increments on the same v0.4.6 + preceding patch-chain baseline; neither depends on the other. #10 extends the existing maintenance CLI without replacing migration/reclaim actions. New patches are appended in order of addition unless dependencies require otherwise. To build with upstream patches only, supply `2112 2163 2174 2198 2209 2221 2322` as `prs`.
+The storage fork additions preserve dependency order (#2322 sits between fork#4 and fork#7): `fork#1` (external checkpoint/artifact storage), `fork#3` (migration, validation and SQL payload retirement; depends on #1), then `fork#4` (manual checkpoint/artifact reclamation; depends on #3). `fork#7` (workspace artifact editing with history and restore) depends on #1 and requires the history reclaim guard in #4. `fork#6` (shared child owner workspace restore) is based directly on v0.4.6 and is appended independently after #7. `fork#8` (artifact text editing UI) depends on #7. `fork#9` (backend-aware bounded large checkpoints and manual checkpoint API) and `fork#10` (manual storage compact/optimize) are independent increments on the same v0.4.6 + preceding patch-chain baseline; neither depends on the other. #10 extends the existing maintenance CLI without replacing migration/reclaim actions. New patches are appended in order of addition unless dependencies require otherwise. To build with upstream patches only, supply `2112 2163 2174 2198 2209 2221 2322` as `prs`.
 
 Fork patches are preferred from `patches/<tag>/fork/<number>.patch`; if absent, the workflow downloads that fork PR's diff. Every patch is checked and applied in list order, with immediate failure on invalid entries, API failures, duplicate/already-applied patches, or failed checks. Upstream PRs retain the merge-commit ancestor skip behavior.
 
-For `v0.4.6`, the pinned sources are:
+For `v0.4.6`, [patch-chain-manifest.json](patch-chain-manifest.json) is the authoritative ordered provenance and scope record. Each entry records the full source/base SHA, dependencies, patch SHA256, file list, hunk fingerprints and introduced functions. `Base-commit` describes the source diff baseline; application uses v0.4.6 plus every preceding chain item. Intentional backports (#2163, fork#1/#3/#4/#7) must retain their documented adaptations rather than being replaced by a smaller current PR diff.
 
-- `fork/1.patch`: `b0ca6f4b884d1bc887ff3f1194df235b0095378d`, based on `86bcbcd7cc033f259ff92d69694b8f1561e48445`; deployment documentation is relocated after existing backports.
-- `fork/3.patch`: `2c1abb453354612a10ca9fd3e5fc330ea584abe8`, based on `b0ca6f4b884d1bc887ff3f1194df235b0095378d`; unchanged commit diff.
-- `fork/4.patch`: original reclaim source `92a3d0edef94579dd4040db4431a7854928c38eb`, based on `2c1abb453354612a10ca9fd3e5fc330ea584abe8`, plus the guard diff `a8f61c155ecb507f310cb6e5464abd87393411be..6871a876d4dbc69bc6100649c9976bc8bc711594`. This protects historical legacy blobs and external objects, including retries and deployments without a history table; its production code is unchanged and test fixtures accommodate #7 AutoMigrate and explicitly test a missing history table. It does not import the whole rebased PR.
-- `fork/7.patch`: full PR diff `1d244208afdf579796a27c664bcb3d1a0e5a0026..bd9a4c12ff3916df9e4b3332ff0f8e5afee3d857`, with only `allModels` context adapted to preserve the migration/reclaim model registrations.
-- `fork/6.patch`: source `207bd0f07394cd092b7fe02d06554a392a27e35d`, based on v0.4.6 `86bcbcd7cc033f259ff92d69694b8f1561e48445`; unchanged diff, no dependency on the fork storage chain.
-- `fork/8.patch`: source `0f83b0cba425c699cc6c4b4ed6f63ceb8d959b52`, based on PR7 `72b6e118a229927407857cdf12ed7fbaa166f418`; unchanged frontend diff for Markdown/JSON/plain text editing UI.
+#2322 pins the complete ten-file diff `e66fbac189bbf11379da13cd62c5954df6e6687c..657adfd9a607d9401394d5e3411d2b0ecb0af2ac`. Production hunks are unchanged; the parallel-run test normalizes a cross-VM array with `structuredClone` before strict comparison. This includes the parent-chain issue model, `mergeRunList`, notification/card resolvers and approval race tests.
 
-Each patch records its sources and adaptations. Other release tags require separate compatibility checks.
+fork#8 pins `72b6e118a229927407857cdf12ed7fbaa166f418..22c4affc40848502859e6f29824855de9459f325`. Its three files (`runs.js`, `artifacts.css`, `runs-actions.test.mjs`) all match that head after chain application. The CSS and save/preview test hunks are in fork#8, not fork#7. fork#7 supplies the backend edit/history API; fork#8 includes dirty-close/Escape/backdrop confirmation. No source branch refresh was needed.
+
+`tests/test_pinned_chain.sh` now runs `tests/test_chain_semantics.mjs` after all 18 patches, checking manifest hashes, actual parent-chain behavior, production resolver callers, merge behavior, CSS/test coverage and unsaved-edit close handlers. Node.js is required.
 
 ## 1. Check Your Server Architecture
 
@@ -94,8 +91,8 @@ bash tests/test_pinned_chain.sh /path/to/LoopForge v0.4.6
 
 ### Sidebar ordering and task grouping (fork#11)
 
-`fork/11.patch` pins PR #11 head `1634532e9334aa495fab04f4b00f12bcb9036de0` (commits `040147b7fe9fd0491e91f6f0c47d1de9d3151ae5` and `1634532e9334aa495fab04f4b00f12bcb9036de0`). The source diff is against parent `86bcbcd7cc033f259ff92d69694b8f1561e48445`. It adds actionable sidebar ordering, expandable run history, and latest pending run grouping by task with supporting lane/requirement fields. Generated after replaying the complete pinned chain through fork#13 on v0.4.6, it applies unchanged without conflict or context adaptations. The default chain appends fork#11 is the final fork patch in the default chain; PR #2322 carries the former fork#12/fork#13 approval semantics.
+`fork/11.patch` pins PR #11 head `1634532e9334aa495fab04f4b00f12bcb9036de0` (commits `040147b7fe9fd0491e91f6f0c47d1de9d3151ae5` and `1634532e9334aa495fab04f4b00f12bcb9036de0`). The source diff is against parent `86bcbcd7cc033f259ff92d69694b8f1561e48445`. It adds actionable sidebar ordering, expandable run history, and latest pending run grouping by task with supporting lane/requirement fields. It applies after the preceding 17 pinned patches on v0.4.6 without conflict or context adaptations. fork#11 is the final patch in the default chain; PR #2322 carries the former fork#12/fork#13 approval semantics.
 
-### Approval issue #90 race fix (fork#12)
+### Approval issue #90 race fix
 
-`fork/12.patch` pins PR #12 head `d8342ba139bf0bdfee729ad444ba549b9c9a03b6`, replayed onto the default chain after fork#13 and fork#11.
+The former fork#12/fork#13 approval changes are carried by the complete upstream #2322 patch. They are not separate default chain entries.

@@ -1,3 +1,11 @@
+Source: https://github.com/Tencent/LoopForge/pull/2163
+Source-commit: c08e4a54cd39bcebf6c838a6198802ce1d33745c
+Base-commit: d43ccdbf6b32482e06ce9867b3f9fd1308237ae0
+Backport: retain pinned v0.4.6 recovery/polling/index backport and tests, including adaptations beyond closed unmerged source PR; current Source-commit is a reference, not a full diff import. Later settled-checkpoint SQL sweep changes are outside this retained subset; see manifest.
+Retained-patch-repository: https://github.com/catclever/loopforge-patched
+Retained-patch-commit: 104c95931b01e21eb155d2faa17956d4149edc7d
+Retained-patch-sha256: 20f48f4b0236928b781ddc77f7fcf60af9bf874791b6ea287bc32401367dd4a2
+
 diff --git a/internal/engine/run_recovery.go b/internal/engine/run_recovery.go
 index b3ddc60b80..aa5e2df4aa 100644
 --- a/internal/engine/run_recovery.go
