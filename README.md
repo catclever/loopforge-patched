@@ -91,7 +91,7 @@ bash tests/test_pinned_chain.sh /path/to/LoopForge v0.4.6
 
 ### Sidebar ordering and task grouping (fork#11)
 
-`fork/11.patch` pins PR #11 head `1634532e9334aa495fab04f4b00f12bcb9036de0` (commits `040147b7fe9fd0491e91f6f0c47d1de9d3151ae5` and `1634532e9334aa495fab04f4b00f12bcb9036de0`). The source diff is against parent `86bcbcd7cc033f259ff92d69694b8f1561e48445`. It adds actionable sidebar ordering, expandable run history, and latest pending run grouping by task with supporting lane/requirement fields. It applies after the preceding 17 pinned patches on v0.4.6 without conflict or context adaptations. fork#11 is the final patch in the default chain; PR #2322 carries the former fork#12/fork#13 approval semantics.
+`fork/11.patch` pins PR #11 head `6c24f9dc321201ba2939cd5a99afe91c2795cf5c`, including the App sidebar run-history integration fix. The source diff is against parent `86bcbcd7cc033f259ff92d69694b8f1561e48445`. It adds actionable sidebar ordering, expandable run history, and latest pending run grouping by task with supporting lane/requirement fields. It applies after the preceding 17 pinned patches on v0.4.6 without conflict or context adaptations. fork#11 is the final patch in the default chain; PR #2322 carries the former fork#12/fork#13 approval semantics.
 
 ### Approval issue #90 race fix
 

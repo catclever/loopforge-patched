@@ -1,7 +1,505 @@
 Source: https://github.com/catclever/LoopForge/pull/11
-Source-commit: 1634532e9334aa495fab04f4b00f12bcb9036de0
+Source-commit: 6c24f9dc321201ba2939cd5a99afe91c2795cf5c
 Base-commit: 86bcbcd7cc033f259ff92d69694b8f1561e48445
 
+diff --git a/chatbot/src/App.jsx b/chatbot/src/App.jsx
+index 8caf9762..88b63f2f 100644
+--- a/chatbot/src/App.jsx
++++ b/chatbot/src/App.jsx
+@@ -1,3 +1,4 @@
++import { RunHistory } from "./RunHistory.jsx";
+ import React, {
+   useCallback,
+   useEffect,
+@@ -1407,8 +1408,10 @@ export default function App() {
+     pinned,
+     activeId: chat.activeId,
+     hideIdleRuns: true,
++    groupRuns: sidebarTab !== "scheduled",
+     bucket: sidebarTab === "scheduled" ? "scheduled" : "personal",
+   });
++
+   const scheduledTaskGroups = useMemo(
+     () =>
+       sidebarTab === "scheduled" && scheduledGroupMode === "task"
+@@ -2253,7 +2256,9 @@ export default function App() {
+                   )
+                 ) : (
+                   <>
+-                    {sidebarSections.groups.length ? (
++                    <RunHistory sections={sidebarSections.runs} activeId={chat.activeId} archived={archived}
++                  renderSession={(session) => renderSession(session, { projectName: sessionProjectName(session.projectId, chat.projects) })} />
++                {sidebarSections.groups.length ? (
+                       sidebarSections.groups.map((group) => {
+                         const stored = collapsedProjects[`sched:${group.projectId}`];
+                         const expanded = stored !== true;
+@@ -2310,6 +2315,8 @@ export default function App() {
+                     )}
+                   </SidebarSection>
+                 ) : null}
++                <RunHistory sections={sidebarSections.runs} activeId={chat.activeId} archived={archived}
++                  renderSession={(session) => renderSession(session, { projectName: sessionProjectName(session.projectId, chat.projects) })} />
+                 {sidebarSections.groups.length ? (
+                   <>
+                     {sidebarSections.groups.map((group) => {
+@@ -2377,6 +2384,7 @@ export default function App() {
+                   </>
+                 ) : null}
+                 {!sidebarSections.pinnedSessions.length &&
++                  !sidebarSections.runs?.actionable.length && !sidebarSections.runs?.operated.length && !sidebarSections.runs?.history.length &&
+                 !sidebarSections.groups.length ? (
+                   <div className="empty-session-list">
+                     <p className="end-label">
+diff --git a/chatbot/src/RunHistory.jsx b/chatbot/src/RunHistory.jsx
+new file mode 100644
+index 00000000..8255a0b2
+--- /dev/null
++++ b/chatbot/src/RunHistory.jsx
+@@ -0,0 +1,28 @@
++import React, { useState } from "react";
++
++// renderSession is App's existing row: selection, context menu, pinning and
++// responsive navigation all stay on the same path as ordinary conversations.
++export function RunHistory({ sections, activeId = "", archived = false, query = "", renderSession }) {
++  const [expanded, setExpanded] = useState(false);
++  if (!sections) return null;
++  const { actionable = [], operated = [], history = [] } = sections;
++  const shown = expanded || archived || query ? history : history.filter((s) => s.id === activeId);
++  const hidden = history.length - shown.length;
++  const group = (title, rows, kind) => rows.length ? (
++    <section className={`sidebar-run-group sidebar-run-${kind}`} aria-label={title}>
++      <h3 className="section-label">{title} <span>{rows.length}</span></h3>
++      {rows.map((session) => renderSession(session))}
++    </section>
++  ) : null;
++  return <div className="sidebar-run-history">
++    {group("待我处理", actionable, "actionable")}
++    {group("已处理的运行", operated, "operated")}
++    {history.length ? <section className="sidebar-run-group" aria-label="运行历史">
++      <button type="button" className="sidebar-more sidebar-run-toggle" aria-expanded={expanded || archived || !!query}
++        onClick={() => setExpanded((value) => !value)}>
++        {expanded ? "收起运行历史" : `展开全部运行（${hidden} 条隐藏）`}
++      </button>
++      {shown.map((session) => renderSession(session))}
++    </section> : null}
++  </div>;
++}
+diff --git a/chatbot/src/navigation.css b/chatbot/src/navigation.css
+index fedc73d2..bb2357ae 100644
+--- a/chatbot/src/navigation.css
++++ b/chatbot/src/navigation.css
+@@ -997,3 +997,10 @@
+   color: #f38989;
+   background: rgb(243 137 137 / 16%);
+ }
++
++/* Run attention groups share App's normal selectable conversation rows. */
++.chat-shell .sidebar-run-history { margin-bottom: 12px; }
++.chat-shell .sidebar-run-group { border-bottom: 1px solid var(--line); padding: 4px 0; }
++.chat-shell .sidebar-run-group .section-label { display: flex; justify-content: space-between; margin: 6px 12px; font-size: 11px; font-weight: 500; color: var(--muted); }
++.chat-shell .sidebar-run-group .session-row { margin-left: 6px; margin-right: 6px; }
++.chat-shell .sidebar-run-toggle { width: 100%; text-align: left; }
+diff --git a/chatbot/src/session-sections.js b/chatbot/src/session-sections.js
+index 7236530b..1ae5f41c 100644
+--- a/chatbot/src/session-sections.js
++++ b/chatbot/src/session-sections.js
+@@ -129,11 +129,36 @@ export function splitSidebarSections(
+     );
+ 
+   const rest = visible.filter((session) => !pinIds.has(session.id));
++  if (!options.groupRuns) return { pinnedSessions, groups: groupSessionHistory(rest, projects, { archived }) };
+ 
+-  return {
+-    pinnedSessions,
+-    groups: groupSessionHistory(rest, projects, { archived }),
+-  };
++  // Use the same tab/archive/membership/search filter as ordinary conversations,
++  // but retain every run in expandable history, including untouched terminal runs.
++  const all = visibleSessions(sessions, projects, { ...options, hideIdleRuns: false })
++    .filter((session) => !pinIds.has(session.id));
++  const runs = runSidebarSections(all, options);
++  const runIds = new Set([...runs.actionable, ...runs.operated, ...runs.history].map((s) => s.id));
++  return { pinnedSessions, groups: groupSessionHistory(rest.filter((s) => !runIds.has(s.id)), projects, { archived }), runs };
++}
++
++// These are server-derived attention flags. Never infer authorization from a
++// running status, message count or a client-side guess at gate decision actors.
++export function runSidebarSections(sessions, { archived = false } = {}) {
++  const rows = (sessions || []).filter((s) => s.shared && s.runId && s.runStatus);
++  const terminal = (s) => ["succeeded", "failed", "cancelled", "canceled", "done", "skipped"].includes(s.runStatus);
++  const sorted = [...rows].sort((a,b) =>
++    (Date.parse(b.runCreatedAt) || 0) - (Date.parse(a.runCreatedAt) || 0) || String(a.id).localeCompare(String(b.id)));
++  const latest = new Set();
++  const actionable = [], operated = [], history = [];
++  for (const session of sorted) {
++    if (!archived && !terminal(session) && session.runActionable) {
++      // Scope task identity by project and workflow; no task means no dedupe.
++      const key = session.runTaskId ? JSON.stringify([session.projectId || "", session.workflowId || session.sopId || "", session.runTaskId]) : null;
++      if (!key || !latest.has(key)) { actionable.push(session); if (key) latest.add(key); continue; }
++    }
++    if (!archived && !terminal(session) && session.runOperated) operated.push(session);
++    else history.push(session);
++  }
++  return { actionable, operated, history };
+ }
+ 
+ // Groups scheduled task conversations by their schedule job (taskId, or title
+diff --git a/chatbot/tests/run-history.test.jsx b/chatbot/tests/run-history.test.jsx
+new file mode 100644
+index 00000000..e8c28a55
+--- /dev/null
++++ b/chatbot/tests/run-history.test.jsx
+@@ -0,0 +1,22 @@
++import React from "react";
++import { describe, test, expect, vi } from "vitest";
++import { render, screen, fireEvent } from "@testing-library/react";
++import { RunHistory } from "../src/RunHistory.jsx";
++import { splitSidebarSections } from "../src/session-sections.js";
++describe("App run history component",()=>{
++ const rows=[{id:"new",shared:true,runId:"r-new",runStatus:"waiting",runActionable:true,runTaskId:"t",runCreatedAt:"2026-12-02"},{id:"old",shared:true,runId:"r-old",runStatus:"waiting",runActionable:true,runTaskId:"t",runCreatedAt:"2026-12-01"}];
++ const sections=()=>splitSidebarSections(rows,[],{groupRuns:true}).runs;
++ test("expands and collapses, retaining toggle and actual session selection",()=>{
++  const open=vi.fn();render(<RunHistory sections={sections()} renderSession={s=><button key={s.id} onClick={()=>open(s.id)}>{s.id}</button>}/>);
++  expect(screen.queryByRole("button",{name:"old"})).toBeNull();
++  fireEvent.click(screen.getByRole("button",{name:/展开全部运行/}));
++  fireEvent.click(screen.getByRole("button",{name:"old"}));expect(open).toHaveBeenCalledWith("old");
++  fireEvent.click(screen.getByRole("button",{name:"收起运行历史"}));
++  expect(screen.queryByRole("button",{name:"old"})).toBeNull();
++  expect(screen.getByRole("button",{name:/1 条隐藏/})).toHaveAttribute("aria-expanded","false");
++ });
++ test.each([{activeId:"old"},{archived:true},{query:"old"}])("keeps active/archive/search visible: %j",props=>{
++  render(<RunHistory sections={sections()} {...props} renderSession={s=><button key={s.id}>{s.id}</button>}/>);
++  expect(screen.getByRole("button",{name:"old"})).toBeInTheDocument();
++ });
++});
+diff --git a/chatbot/tests/run-sidebar-sections.test.mjs b/chatbot/tests/run-sidebar-sections.test.mjs
+new file mode 100644
+index 00000000..e4d7ec43
+--- /dev/null
++++ b/chatbot/tests/run-sidebar-sections.test.mjs
+@@ -0,0 +1,31 @@
++import { describe, test, expect } from "vitest";
++import { splitSidebarSections, runSidebarSections } from "../src/session-sections.js";
++const run=(id,extra={})=>({id,title:id,shared:true,runId:`r-${id}`,runStatus:"waiting",runTaskId:"loop-task",runCreatedAt:"2026-12-01",runActionable:true,...extra});
++describe("real API run attention sections",()=>{
++ test("uses creation time and stable tie break and retains older pending",()=>{
++  const rows=[run("old",{updatedAt:"2026-12-31"}),run("z",{runCreatedAt:"2026-12-02"}),run("a",{runCreatedAt:"2026-12-02"})];
++  const result=runSidebarSections(rows);
++  expect(result.actionable.map(s=>s.id)).toEqual(["a"]);
++  expect(result.history.map(s=>s.id)).toEqual(["z","old"]);
++  expect(runSidebarSections([...rows].reverse())).toEqual(result);
++ });
++ test("only server flags confer priority, not running status or imagined gate actor",()=>{
++  const result=runSidebarSections([run("running",{runActionable:false,runStatus:"running",messageCount:0}),run("operated",{runActionable:false,runOperated:true}),run("terminal",{runStatus:"succeeded",runOperated:true})]);
++  expect(result.actionable).toEqual([]);expect(result.operated.map(s=>s.id)).toEqual(["operated"]);expect(result.history).toHaveLength(2);
++ });
++ test("scopes task identity by project and workflow, missing tasks remain independent",()=>{
++  expect(runSidebarSections([run("p1"),run("p2",{projectId:"dp"}),run("w2",{workflowId:"other"}),run("none",{runTaskId:""})]).actionable).toHaveLength(4);
++ });
++ test("split honors archive, tabs, membership and search, excludes pins and duplicate project rows",()=>{
++  const rows=[run("pending"),run("old"),run("pinned"),run("archive",{archived:true}),run("scheduled",{source:"scheduled"}),{id:"chat",title:"chat"}];
++  const split=opts=>splitSidebarSections(rows,[],{groupRuns:true,...opts});
++  const result=split({bucket:"personal",pinned:["pinned"]});
++  expect(result.pinnedSessions.map(s=>s.id)).toEqual(["pinned"]);
++  expect(result.groups.flatMap(g=>g.sessions.map(s=>s.id))).toEqual(["chat"]);
++  expect([...result.runs.actionable,...result.runs.history].map(s=>s.id).sort()).toEqual(["old","pending"]);
++  expect(split({archived:true}).runs.history.map(s=>s.id)).toEqual(["archive"]);
++  expect(split({mineOnly:true,currentUserId:999}).runs.actionable).toEqual([]);
++  expect(split({query:"old"}).runs.actionable.map(s=>s.id)).toEqual(["old"]);
++  expect(split({activeId:"pending"}).runs.history.some(s=>s.id==="pending")).toBe(true);
++ });
++});
+diff --git a/internal/httpapi/assistant_session.go b/internal/httpapi/assistant_session.go
+index ef849e16..e9a4dcb2 100644
+--- a/internal/httpapi/assistant_session.go
++++ b/internal/httpapi/assistant_session.go
+@@ -152,7 +152,7 @@ func (h *assistantHandlers) listSessions(c *gin.Context) {
+ 	for i := range out {
+ 		out[i] = sanitizeAssistantSessionForViewer(out[i], current.ID)
+ 	}
+-	c.JSON(200, decorateRunSessions(h.repo, out))
++	c.JSON(200, decorateRunSessions(h.repo, out, runSidebarViewer{UserID: current.ID, PlatformAdmin: h.isPlatformAdmin(c.Request)}))
+ }
+ 
+ // visibleAssistantConversations deduplicates candidates by ID (keeping the
+@@ -355,7 +355,7 @@ func (h *assistantHandlers) session(c *gin.Context) {
+ 				c.JSON(404, gin.H{"error": "对话不存在"})
+ 				return
+ 			}
+-			header := decorateRunSessionView(h.repo, session)
++			header := decorateRunSessionView(h.repo, session, runSidebarViewer{UserID: current.ID, PlatformAdmin: h.isPlatformAdmin(c.Request)})
+ 			c.JSON(200, gin.H{"id": header.ID, "title": header.Title, "displayTitle": header.DisplayTitle, "titleEdited": header.TitleEdited, "titleGenerated": header.TitleGenerated})
+ 			return
+ 		}
+@@ -409,7 +409,7 @@ func (h *assistantHandlers) session(c *gin.Context) {
+ 				item.IssueID = run.ExecutionContext.IssueID
+ 			}
+ 		}
+-		view := decorateRunSessionView(h.repo, item)
++		view := decorateRunSessionView(h.repo, item, runSidebarViewer{UserID: current.ID, PlatformAdmin: h.isPlatformAdmin(c.Request)})
+ 		view.MessagesPartial = partial
+ 		view.MessagesOffset = offset
+ 		if item.IssueID != "" && item.RunID == "" && !item.Shared {
+diff --git a/internal/httpapi/assistant_session_list_test.go b/internal/httpapi/assistant_session_list_test.go
+index 0d2cdd31..3093919c 100644
+--- a/internal/httpapi/assistant_session_list_test.go
++++ b/internal/httpapi/assistant_session_list_test.go
+@@ -344,7 +344,10 @@ func TestAssistantSessionListQueryCountIsBounded(t *testing.T) {
+ 			t.Fatalf("list failed or transferred history: %d", rec.Code)
+ 		}
+ 		for _, sql := range recorder.queries {
+-			for _, table := range []string{"run_nodes", "run_events", "run_artifacts", "run_logs", "run_telemetry"} {
++			if strings.Contains(sql, "run_nodes") && (strings.Contains(sql, "SELECT *") || strings.Contains(sql, "status,payload") || !strings.Contains(sql, "gateResult.decision")) {
++				t.Fatalf("unbounded node payload: %s", sql)
++			}
++			for _, table := range []string{"run_events", "run_artifacts", "run_logs", "run_telemetry"} {
+ 				if strings.Contains(sql, table) {
+ 					t.Fatalf("session listing loaded %s", table)
+ 				}
+@@ -355,7 +358,7 @@ func TestAssistantSessionListQueryCountIsBounded(t *testing.T) {
+ 	}
+ 	// Run decoration adds three fixed reads (message counts, run headers and
+ 	// requirement identities); the count must still not grow with the list.
+-	if counts[0] != counts[1] || counts[1] > 10 {
++	if counts[0] != counts[1] || counts[1] > 15 {
+ 		t.Fatalf("session count increased database work: %v", counts)
+ 	}
+ }
+diff --git a/internal/httpapi/assistant_session_runs.go b/internal/httpapi/assistant_session_runs.go
+index 0b8cd08e..cf90181f 100644
+--- a/internal/httpapi/assistant_session_runs.go
++++ b/internal/httpapi/assistant_session_runs.go
+@@ -16,9 +16,13 @@ import (
+ // looked ownerless.
+ type runSessionView struct {
+ 	assistantConversation
+-	DisplayTitle   string `json:"displayTitle,omitempty"`
+-	RunStatus      string `json:"runStatus,omitempty"`
+-	RunStatusLabel string `json:"runStatusLabel,omitempty"`
++	DisplayTitle   string    `json:"displayTitle,omitempty"`
++	RunStatus      string    `json:"runStatus,omitempty"`
++	RunStatusLabel string    `json:"runStatusLabel,omitempty"`
++	RunCreatedAt   time.Time `json:"runCreatedAt,omitempty"`
++	RunTaskID      string    `json:"runTaskId,omitempty"`
++	RunActionable  bool      `json:"runActionable"`
++	RunOperated    bool      `json:"runOperated"`
+ 	// SOPName is kept out of the title and shown on hover instead.
+ 	SOPName string `json:"sopName,omitempty"`
+ 	// MessageCount is omitted when it could not be read, so a failed count
+@@ -41,7 +45,7 @@ func rootRunConversation(item domain.AssistantSession) bool {
+ 
+ // decorateRunSessions decorates the whole history list from three batched
+ // reads, so the endpoint's database work stays flat as the list grows.
+-func decorateRunSessions(st *repo.Store, items []assistantConversation) []runSessionView {
++func decorateRunSessions(st *repo.Store, items []assistantConversation, viewers ...runSidebarViewer) []runSessionView {
+ 	views := make([]runSessionView, 0, len(items))
+ 	runIDs, sessionIDs := []string{}, []string{}
+ 	for _, item := range items {
+@@ -52,6 +56,11 @@ func decorateRunSessions(st *repo.Store, items []assistantConversation) []runSes
+ 		sessionIDs = append(sessionIDs, item.ID)
+ 	}
+ 	metas := st.SidebarRunMetas(runIDs)
++	tasks := st.SidebarRunTaskIDs(runIDs)
++	projectIDs := []string{}
++	for _, meta := range metas {
++		projectIDs = append(projectIDs, meta.ProjectID)
++	}
+ 	counts := st.AssistantSessionMessageCounts(sessionIDs)
+ 	issueIDs := make([]string, 0, len(metas))
+ 	for _, meta := range metas {
+@@ -60,11 +69,19 @@ func decorateRunSessions(st *repo.Store, items []assistantConversation) []runSes
+ 		}
+ 	}
+ 	issues := st.IssueSidebarIdentities(issueIDs)
++	for _, issue := range issues {
++		projectIDs = append(projectIDs, issue.ProjectID)
++	}
++	projects, _ := st.ProjectMemberships(projectIDs)
+ 	for _, item := range items {
+ 		view := runSessionView{assistantConversation: item}
+ 		if meta, ok := metas[item.RunID]; ok && rootRunConversation(item) {
+ 			count, counted := counts[item.ID]
++			if meta.RunTaskID == "" {
++				meta.RunTaskID = tasks[item.RunID]
++			}
+ 			applyRunSessionMeta(&view, meta, issues[meta.IssueID], count, counted)
++			applyRunSidebarPermission(&view, meta, issues[meta.IssueID], projects, viewers)
+ 		}
+ 		views = append(views, view)
+ 	}
+@@ -118,30 +135,50 @@ func disambiguateRunTitles(views []runSessionView, metas map[string]repo.Sidebar
+ 
+ // decorateRunSessionView decorates a single conversation opened by its URL, so
+ // the header shows the same name as the history row.
+-func decorateRunSessionView(st *repo.Store, item assistantConversation) runSessionView {
+-	view := runSessionView{assistantConversation: item}
+-	if !rootRunConversation(item) {
+-		return view
++func decorateRunSessionView(st *repo.Store, item assistantConversation, viewers ...runSidebarViewer) runSessionView {
++	return decorateRunSessions(st, []assistantConversation{item}, viewers...)[0]
++}
++
++type runSidebarViewer struct {
++	UserID        int64
++	PlatformAdmin bool
++}
++
++// Priority is a personal attention signal, not an authorization grant. Keep
++// designated roles consistent with NodeApprovers.Allows and require project write
++// membership even for an issue's assignee. The mutation endpoints retain their guards.
++func applyRunSidebarPermission(view *runSessionView, meta repo.SidebarRunMeta, issue repo.SidebarIssue, projects map[string]domain.Project, viewers []runSidebarViewer) {
++	if len(viewers) == 0 || !sopRun(meta) || len(meta.PendingApprovers) == 0 {
++		return
++	}
++	viewer := viewers[0]
++	if viewer.UserID <= 0 {
++		return
+ 	}
+-	metas := st.SidebarRunMetas([]string{item.RunID})
+-	counts := st.AssistantSessionMessageCounts([]string{item.ID})
+-	meta, ok := metas[item.RunID]
+-	if !ok {
+-		return view
++	projectID := meta.ProjectID
++	if issue.ProjectID != "" {
++		projectID = issue.ProjectID
+ 	}
+-	issue := repo.SidebarIssue{}
+-	if id := strings.TrimSpace(meta.IssueID); id != "" {
+-		issue = st.IssueSidebarIdentities([]string{id})[id]
++	project, found := projects[projectID]
++	writer := viewer.PlatformAdmin || !found || (project.OwnerID == 0 && len(project.Members) == 0) || project.HasWritableMember(viewer.UserID)
++	if !writer {
++		return
++	}
++	for _, approvers := range meta.PendingApprovers {
++		if approvers.Allows(viewer.UserID, project, meta.ResponsibleUserID) || issue.AssigneeUserID == viewer.UserID || meta.ResponsibleUserID == viewer.UserID {
++			view.RunActionable = true
++			return
++		}
+ 	}
+-	count, counted := counts[item.ID]
+-	applyRunSessionMeta(&view, meta, issue, count, counted)
+-	return view
+ }
+ 
+ func applyRunSessionMeta(view *runSessionView, meta repo.SidebarRunMeta, issue repo.SidebarIssue, messageCount int, counted bool) {
+ 	// A retired 自由协作 run or a chat workspace is a conversation, not a LOOP:
+ 	// it has no nodes and stays "waiting" for good, so neither a 待处理 chip
+ 	// nor a LOOP name would mean anything. Only its task names the row.
++	view.RunCreatedAt = meta.CreatedAt
++	view.RunTaskID = meta.RunTaskID
++	view.RunOperated = meta.Operated
+ 	if sopRun(meta) {
+ 		view.RunStatus = meta.Status
+ 		view.RunStatusLabel = runSessionStatusLabel(meta.Status)
+diff --git a/internal/httpapi/assistant_session_runs_test.go b/internal/httpapi/assistant_session_runs_test.go
+index f3e18da4..67b280ce 100644
+--- a/internal/httpapi/assistant_session_runs_test.go
++++ b/internal/httpapi/assistant_session_runs_test.go
+@@ -265,3 +265,102 @@ func TestRunSessionMessageCountOmittedWhenUnread(t *testing.T) {
+ 		t.Fatalf("empty run count missing: %s", raw)
+ 	}
+ }
++
++// Exercise the real list and detail response; scheduled task identity must never
++// be overwritten by the LOOP task mapping, and gate reasons stay private.
++func TestAssistantRunSidebarProjection(t *testing.T) {
++	h, owner, viewer, prefix := sessionListFixture(t)
++	putSessionListProject(t, h, domain.Project{ID: prefix, OwnerID: owner.ID, Members: []domain.ProjectMember{{UserID: viewer.ID, Role: "member"}}})
++	started := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
++	issue := domain.Issue{ID: prefix + "issue", ProjectID: prefix, AssigneeUserID: viewer.ID}
++	if err := h.repo.PutIssue(issue); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { h.repo.DB.Exec("DELETE FROM issues WHERE id=?", issue.ID) })
++	for _, tc := range []struct {
++		name, status, nodeStatus             string
++		designated, assignee, operated, want bool
++	}{
++		{"approver", "running", "waiting_approval", true, false, false, true},
++		{"other", "waiting", "waiting_approval", false, false, false, false},
++		{"assignee", "waiting", "pending_input", false, true, false, true},
++		{"running", "running", "running", true, false, false, false},
++		{"operated", "running", "succeeded", false, false, true, false},
++		{"terminal", "succeeded", "waiting_approval", true, true, true, false},
++		{"waiting", "waiting", "waiting", true, false, false, true},
++	} {
++		runID := prefix + tc.name
++		approver := owner.ID
++		if tc.designated {
++			approver = viewer.ID
++		}
++		ctx := domain.TelemetryContext{ProjectID: prefix}
++		if tc.assignee {
++			ctx.IssueID = issue.ID
++		}
++		node := &domain.NodeRun{NodeID: "gate", Status: tc.nodeStatus}
++		if tc.operated {
++			node.GateResult = &domain.GateResult{Decision: "pass", Reason: "private-gate-reason"}
++		}
++		putSessionListRun(t, h, domain.Run{ID: runID, Status: tc.status, WorkflowID: "wf", CreatedAt: started, ExecutionContext: ctx,
++			WorkflowSnapshot: domain.WorkflowDefinition{ID: "wf", Nodes: []domain.WorkflowNode{{ID: "gate", Type: "approval", Approvers: &domain.NodeApprovers{UserIDs: []int64{approver}}}}}, Nodes: map[string]*domain.NodeRun{"gate": node}})
++		task := domain.Task{ID: runID + "-task", RunID: runID, CreatedAt: started}
++		if err := h.repo.PutTask(task); err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { h.repo.DB.Exec("DELETE FROM tasks WHERE id=?", task.ID) })
++		session := domain.AssistantSession{ID: repo.RunAssistantSessionID(runID), RunID: runID, ProjectID: prefix, Shared: true, TaskID: "schedule-job", UserID: owner.ID}
++		putSessionListConversation(t, h, owner.ID, session)
++		// Both paths use the same projection and current viewer identity.
++		c, rec := workbenchContext(viewer, "GET", "/api/assistant/sessions", bytes.NewBuffer(nil))
++		h.listSessions(c)
++		if rec.Code != 200 {
++			t.Fatalf("%s: %d %s", tc.name, rec.Code, rec.Body)
++		}
++		if strings.Contains(rec.Body.String(), "private-gate-reason") {
++			t.Fatal("gate reason leaked")
++		}
++		var list []runSessionView
++		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
++			t.Fatal(err)
++		}
++		found := false
++		for _, got := range list {
++			if got.ID != session.ID {
++				continue
++			}
++			found = true
++			if got.RunActionable != tc.want || got.RunOperated != (tc.operated && tc.status != "succeeded") || got.RunTaskID != task.ID || got.TaskID != "schedule-job" || !got.RunCreatedAt.Equal(started) {
++				t.Fatalf("%s projection: %+v", tc.name, got)
++			}
++			single := decorateRunSessionView(h.repo, session, runSidebarViewer{UserID: viewer.ID})
++			if single.RunActionable != got.RunActionable || single.RunOperated != got.RunOperated || single.RunTaskID != got.RunTaskID {
++				t.Fatal("list/detail mismatch")
++			}
++		}
++		if !found {
++			t.Fatalf("missing %s in %s", session.ID, rec.Body)
++		}
++	}
++}
++
++func TestRunSidebarPermissionRolesAndReadOnly(t *testing.T) {
++	project := domain.Project{ID: "p", OwnerID: 1, Members: []domain.ProjectMember{{UserID: 2, Role: "member"}, {UserID: 3, Role: "viewer"}}}
++	for _, tc := range []struct {
++		id                    int64
++		approvers             *domain.NodeApprovers
++		responsible, assignee int64
++		want                  bool
++	}{
++		{1, &domain.NodeApprovers{Roles: []string{"owner"}}, 0, 0, true},
++		{2, &domain.NodeApprovers{Roles: []string{"responsible"}}, 2, 0, true},
++		{2, &domain.NodeApprovers{UserIDs: []int64{1}}, 0, 0, false},
++		{3, &domain.NodeApprovers{UserIDs: []int64{3}}, 0, 3, false},
++	} {
++		v := runSessionView{}
++		applyRunSidebarPermission(&v, repo.SidebarRunMeta{ProjectID: "p", ResponsibleUserID: tc.responsible, PendingApprovers: []*domain.NodeApprovers{tc.approvers}}, repo.SidebarIssue{AssigneeUserID: tc.assignee}, map[string]domain.Project{"p": project}, []runSidebarViewer{{UserID: tc.id}})
++		if v.RunActionable != tc.want {
++			t.Fatalf("user %d actionable %v want %v", tc.id, v.RunActionable, tc.want)
++		}
++	}
++}
 diff --git a/internal/httpapi/space_lanes.go b/internal/httpapi/space_lanes.go
 index 5d2e96fc..75cd47af 100644
 --- a/internal/httpapi/space_lanes.go
@@ -72,6 +570,185 @@ index 0b11e562..d6d61011 100644
  }
  
  func (h *spacesHandlers) post(room domain.ChatRoom, msg domain.ChatMessage) (domain.ChatMessage, error) {
+diff --git a/internal/repo/assistant_run_meta.go b/internal/repo/assistant_run_meta.go
+index 0f35d390..b9d5e29c 100644
+--- a/internal/repo/assistant_run_meta.go
++++ b/internal/repo/assistant_run_meta.go
+@@ -4,6 +4,7 @@ import (
+ 	"encoding/json"
+ 	"fmt"
+ 	"log"
++	"strings"
+ 	"time"
+ 
+ 	"agentflow/internal/domain"
+@@ -24,8 +25,12 @@ type SidebarRunMeta struct {
+ 	ResponsibleUserID int64
+ 	// Input is the head of the task text the run was started with; it names a
+ 	// run that serves no requirement.
+-	Input     string
+-	CreatedAt time.Time
++	Input            string
++	CreatedAt        time.Time
++	RunTaskID        string
++	ProjectID        string
++	PendingApprovers []*domain.NodeApprovers
++	Operated         bool
+ }
+ 
+ // sidebarRunInputChars bounds how much task text the list reads per run.
+@@ -37,6 +42,7 @@ func (r *RunsRepo) SidebarRunMetas(ids []string) map[string]SidebarRunMeta {
+ 	if len(ids) == 0 {
+ 		return out
+ 	}
++	snapshotApprovers := map[string]map[string]*domain.NodeApprovers{}
+ 	nameExpr := "json_extract(snapshot, '$.name')"
+ 	if r.isMySQL() {
+ 		nameExpr = "JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.name'))"
+@@ -51,9 +57,10 @@ func (r *RunsRepo) SidebarRunMetas(ids []string) map[string]SidebarRunMeta {
+ 			Context    []byte
+ 			Input      *string
+ 			Created    *time.Time
++			Nodes      []byte
+ 		}
+ 		err := r.DB.Table("runs").
+-			Select(fmt.Sprintf("id, status, workflow_id, kind, %s AS workflow, execution_context AS context, SUBSTR(input, 1, %d) AS input, created_at AS created", nameExpr, sidebarRunInputChars)).
++			Select(fmt.Sprintf("id, status, workflow_id, kind, %s AS workflow, execution_context AS context, SUBSTR(input, 1, %d) AS input, created_at AS created, %s AS nodes", nameExpr, sidebarRunInputChars, sidebarNodesExpr(r.isMySQL()))).
+ 			Where("id IN ?", ids[start:min(start+500, len(ids))]).
+ 			Scan(&rows).Error
+ 		if err != nil {
+@@ -69,6 +76,22 @@ func (r *RunsRepo) SidebarRunMetas(ids []string) map[string]SidebarRunMeta {
+ 			if len(row.Context) > 0 {
+ 				_ = json.Unmarshal(row.Context, &ctx)
+ 			}
++			meta.RunTaskID = ctx.TaskID
++			meta.ProjectID = ctx.ProjectID
++			var nodes []struct {
++				ID        string                `json:"id"`
++				Type      string                `json:"type"`
++				Approvers *domain.NodeApprovers `json:"approvers"`
++			}
++			_ = json.Unmarshal(row.Nodes, &nodes)
++			for _, n := range nodes {
++				if n.Type == "approval" {
++					if snapshotApprovers[row.ID] == nil {
++						snapshotApprovers[row.ID] = map[string]*domain.NodeApprovers{}
++					}
++					snapshotApprovers[row.ID][n.ID] = n.Approvers
++				}
++			}
+ 			meta.IssueID = ctx.IssueID
+ 			meta.IssueNumber = ctx.IssueNumber
+ 			meta.ResponsibleUserID = ctx.ResponsibleUserID
+@@ -87,13 +110,55 @@ func (r *RunsRepo) SidebarRunMetas(ids []string) map[string]SidebarRunMeta {
+ 			out[row.ID] = meta
+ 		}
+ 	}
++	// Only status and gate decision leave the node table, never outputs/reasons.
++	for start := 0; start < len(ids); start += 500 {
++		var rows []struct{ RunID, NodeID, Status, Decision string }
++		expr := "COALESCE(json_extract(payload, '$.gateResult.decision'), '')"
++		if r.isMySQL() {
++			expr = "COALESCE(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.gateResult.decision')), '')"
++		}
++		err := r.DB.Table("run_nodes").Select("run_id, node_id, status, "+expr+" AS decision").Where("run_id IN ?", ids[start:min(start+500, len(ids))]).Scan(&rows).Error
++		if err != nil {
++			log.Printf("sidebar gate meta read failed: %v", err)
++			continue
++		}
++		for _, n := range rows {
++			m, ok := out[n.RunID]
++			if !ok || sidebarTerminalRun(m.Status) {
++				continue
++			}
++			if strings.TrimSpace(n.Decision) != "" {
++				m.Operated = true
++			}
++			if n.Status == "waiting_approval" || n.Status == "pending_input" || n.Status == "waiting" {
++				m.PendingApprovers = append(m.PendingApprovers, snapshotApprovers[n.RunID][n.NodeID])
++			}
++			out[n.RunID] = m
++		}
++	}
+ 	return out
+ }
+ 
++func sidebarNodesExpr(mysql bool) string {
++	if mysql {
++		return "JSON_EXTRACT(snapshot, '$.nodes')"
++	}
++	return "json_extract(snapshot, '$.nodes')"
++}
++func sidebarTerminalRun(status string) bool {
++	switch status {
++	case "succeeded", "failed", "cancelled", "canceled", "done", "skipped":
++		return true
++	}
++	return false
++}
++
+ // SidebarIssue is the requirement identity shown next to a LOOP run.
+ type SidebarIssue struct {
+-	Number int
+-	Title  string
++	Number         int
++	Title          string
++	AssigneeUserID int64
++	ProjectID      string
+ }
+ 
+ // IssueSidebarIdentities loads only the requirement number and title, never
+@@ -105,18 +170,20 @@ func (r *IssuesRepo) IssueSidebarIdentities(ids []string) map[string]SidebarIssu
+ 	}
+ 	for start := 0; start < len(ids); start += 500 {
+ 		var rows []struct {
+-			ID     string
+-			Number int
+-			Title  string
++			ID             string
++			Number         int
++			Title          string
++			AssigneeUserID int64
++			ProjectID      string
+ 		}
+-		err := r.DB.Table("issues").Select("id, number, title").
++		err := r.DB.Table("issues").Select("id, number, title, assignee_user_id, project_id").
+ 			Where("id IN ?", ids[start:min(start+500, len(ids))]).Scan(&rows).Error
+ 		if err != nil {
+ 			log.Printf("sidebar issue identity read failed: %v", err)
+ 			return out
+ 		}
+ 		for _, row := range rows {
+-			out[row.ID] = SidebarIssue{Number: row.Number, Title: row.Title}
++			out[row.ID] = SidebarIssue{Number: row.Number, Title: row.Title, AssigneeUserID: row.AssigneeUserID, ProjectID: row.ProjectID}
+ 		}
+ 	}
+ 	return out
+diff --git a/internal/repo/tasks.go b/internal/repo/tasks.go
+index 0a4fafbb..e611a56b 100644
+--- a/internal/repo/tasks.go
++++ b/internal/repo/tasks.go
+@@ -88,3 +88,20 @@ func (r *TasksRepo) IssueHasTasks(issueID string) (bool, error) {
+ 	}
+ 	return n > 0, nil
+ }
++
++// SidebarRunTaskIDs maps LOOP runs to their platform task without loading payloads.
++func (r *TasksRepo) SidebarRunTaskIDs(ids []string) map[string]string {
++	out := map[string]string{}
++	for start := 0; start < len(ids); start += 500 {
++		var rows []struct{ ID, RunID string }
++		if err := r.DB.Table("tasks").Select("id, run_id").Where("run_id IN ?", ids[start:min(start+500, len(ids))]).Order("created_at DESC, id ASC").Scan(&rows).Error; err != nil {
++			return out
++		}
++		for _, row := range rows {
++			if out[row.RunID] == "" {
++				out[row.RunID] = row.ID
++			}
++		}
++	}
++	return out
++}
 diff --git a/web/workbench.css b/web/workbench.css
 index c48a9172..8af3d467 100644
 --- a/web/workbench.css

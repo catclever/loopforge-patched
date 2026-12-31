@@ -4933,15 +4933,178 @@
     {
       "id": "fork#11",
       "patch": "patches/v0.4.6/fork/11.patch",
-      "sha256": "211b40c0178e29fea5a0798f334159560de4c12a87a5e289cb0d5d620bf27c8b",
+      "sha256": "7ea84111bd0844b268fddef21e99827b0c8489ab431c5fc65b0529fe9f0ca1ea",
       "source": "https://github.com/catclever/LoopForge/pull/11",
-      "source_commit": "1634532e9334aa495fab04f4b00f12bcb9036de0",
+      "source_commit": "6c24f9dc321201ba2939cd5a99afe91c2795cf5c",
       "base_commit": "86bcbcd7cc033f259ff92d69694b8f1561e48445",
       "dependencies": [],
       "scope": "Pinned PR production and test increment; retain all recorded file/hunk mappings.",
       "retained_patch_commit": null,
       "retained_patch_sha256": null,
       "files": [
+        {
+          "path": "chatbot/src/App.jsx",
+          "hunks": [
+            {
+              "context": "@@ -1,3 +1,4 @@",
+              "changed_lines_sha256": "2851b34e9c918179daa039269b15b119b32bc8c78dde9388a3e2828f6a43a3ac",
+              "introduced_functions": []
+            },
+            {
+              "context": "@@ -1407,8 +1408,10 @@ export default function App() {",
+              "changed_lines_sha256": "ec95f7adb5e92be9306f20107fce86232e67dd2d81581c419add353f58e90c5b",
+              "introduced_functions": []
+            },
+            {
+              "context": "@@ -2253,7 +2256,9 @@ export default function App() {",
+              "changed_lines_sha256": "3d03a30313b203b622470787ed10ac39e1061abaf579debc757dbe8b227e80dd",
+              "introduced_functions": []
+            },
+            {
+              "context": "@@ -2310,6 +2315,8 @@ export default function App() {",
+              "changed_lines_sha256": "38ad9d067714b84d73f06b18736cde18b6cc26fa1c7507189dfeb8c329e7c546",
+              "introduced_functions": []
+            },
+            {
+              "context": "@@ -2377,6 +2384,7 @@ export default function App() {",
+              "changed_lines_sha256": "4fa4e0bd529b41daaf88e7cd9f403f3858003aceb2310827888df2dba22bfd10",
+              "introduced_functions": []
+            }
+          ]
+        },
+        {
+          "path": "chatbot/src/RunHistory.jsx",
+          "hunks": [
+            {
+              "context": "@@ -0,0 +1,28 @@",
+              "changed_lines_sha256": "6447a2be529b850fb904be1394b7c76beb2cbb8b8b6bfb11f257fa8664f985c3",
+              "introduced_functions": []
+            }
+          ]
+        },
+        {
+          "path": "chatbot/src/navigation.css",
+          "hunks": [
+            {
+              "context": "@@ -997,3 +997,10 @@",
+              "changed_lines_sha256": "7a4a23eb1217e724d5f9cacea7060b754b03a049fa2a8443fbe7c12d883ec9d1",
+              "introduced_functions": []
+            }
+          ]
+        },
+        {
+          "path": "chatbot/src/session-sections.js",
+          "hunks": [
+            {
+              "context": "@@ -129,11 +129,36 @@ export function splitSidebarSections(",
+              "changed_lines_sha256": "bdfbf7310fed416e08c3c8bba304361ccfb065c40154d41b9ed2c4d09ad4310f",
+              "introduced_functions": []
+            }
+          ]
+        },
+        {
+          "path": "chatbot/tests/run-history.test.jsx",
+          "hunks": [
+            {
+              "context": "@@ -0,0 +1,22 @@",
+              "changed_lines_sha256": "db3ac5a3bfdac41d7188cf453b956ac6f6d1741f372fa09f7c7b5d745f02eef8",
+              "introduced_functions": []
+            }
+          ]
+        },
+        {
+          "path": "chatbot/tests/run-sidebar-sections.test.mjs",
+          "hunks": [
+            {
+              "context": "@@ -0,0 +1,31 @@",
+              "changed_lines_sha256": "b2cb3af6e648a7d0cc5ccb976b43b5953150f821a413c6b59b3cd3340ec75678",
+              "introduced_functions": []
+            }
+          ]
+        },
+        {
+          "path": "internal/httpapi/assistant_session.go",
+          "hunks": [
+            {
+              "context": "@@ -152,7 +152,7 @@ func (h *assistantHandlers) listSessions(c *gin.Context) {",
+              "changed_lines_sha256": "8d366db768f6034d535b90e1e3b9394779f02c6b651a53a6487ab4f81e0c0ba6",
+              "introduced_functions": []
+            },
+            {
+              "context": "@@ -355,7 +355,7 @@ func (h *assistantHandlers) session(c *gin.Context) {",
+              "changed_lines_sha256": "4c7315d04e3f9028e18ccec7941e3624a98665587c74da639963e2daabf1cd3c",
+              "introduced_functions": []
+            },
+            {
+              "context": "@@ -409,7 +409,7 @@ func (h *assistantHandlers) session(c *gin.Context) {",
+              "changed_lines_sha256": "a73553aba487d9be939201866890fdc5ef2b8d7d66465611a99dd29f7bf02f68",
+              "introduced_functions": []
+            }
+          ]
+        },
+        {
+          "path": "internal/httpapi/assistant_session_list_test.go",
+          "hunks": [
+            {
+              "context": "@@ -344,7 +344,10 @@ func TestAssistantSessionListQueryCountIsBounded(t *testing.T) {",
+              "changed_lines_sha256": "38bdc3fdf4cc11fb0bcecb3978a7805895a49ee5fed8eddbf51b66b0928cb4b9",
+              "introduced_functions": []
+            },
+            {
+              "context": "@@ -355,7 +358,7 @@ func TestAssistantSessionListQueryCountIsBounded(t *testing.T) {",
+              "changed_lines_sha256": "9bbbb57f99600afddd3f6c1552c0b96f61d580833c9d3c2c63d0a8e33de73a62",
+              "introduced_functions": []
+            }
+          ]
+        },
+        {
+          "path": "internal/httpapi/assistant_session_runs.go",
+          "hunks": [
+            {
+              "context": "@@ -16,9 +16,13 @@ import (",
+              "changed_lines_sha256": "b34970c3826ebee94e028f56f94132e7f0b833d71981a042ade0b327a3e105f6",
+              "introduced_functions": []
+            },
+            {
+              "context": "@@ -41,7 +45,7 @@ func rootRunConversation(item domain.AssistantSession) bool {",
+              "changed_lines_sha256": "b54eeaaf48b363e7feb16af0b510e54f790d26949101bbb0f00de34a390dc691",
+              "introduced_functions": [
+                "decorateRunSessions"
+              ]
+            },
+            {
+              "context": "@@ -52,6 +56,11 @@ func decorateRunSessions(st *repo.Store, items []assistantConversation) []runSes",
+              "changed_lines_sha256": "3c8c5206727fedb7859bfadef4f162b3a6eb1422d94e0713b79f22d013d7dad6",
+              "introduced_functions": []
+            },
+            {
+              "context": "@@ -60,11 +69,19 @@ func decorateRunSessions(st *repo.Store, items []assistantConversation) []runSes",
+              "changed_lines_sha256": "af5ad531cc1f89d7521ce631078cc5a04fa71b4a53187aee23c6a551129a6695",
+              "introduced_functions": []
+            },
+            {
+              "context": "@@ -118,30 +135,50 @@ func disambiguateRunTitles(views []runSessionView, metas map[string]repo.Sidebar",
+              "changed_lines_sha256": "c70d68e3015b5e674909dd0ba791e058803afdf48abccec83979d44eb62aa484",
+              "introduced_functions": [
+                "decorateRunSessionView",
+                "applyRunSidebarPermission"
+              ]
+            }
+          ]
+        },
+        {
+          "path": "internal/httpapi/assistant_session_runs_test.go",
+          "hunks": [
+            {
+              "context": "@@ -265,3 +265,102 @@ func TestRunSessionMessageCountOmittedWhenUnread(t *testing.T) {",
+              "changed_lines_sha256": "a514861ebe7136f1464781354e20c327d44e8bd45b32781cf4bb292e00f7866a",
+              "introduced_functions": [
+                "TestAssistantRunSidebarProjection",
+                "TestRunSidebarPermissionRolesAndReadOnly"
+              ]
+            }
+          ]
+        },
         {
           "path": "internal/httpapi/space_lanes.go",
           "hunks": [
@@ -4988,6 +5151,61 @@
           ]
         },
         {
+          "path": "internal/repo/assistant_run_meta.go",
+          "hunks": [
+            {
+              "context": "@@ -4,6 +4,7 @@ import (",
+              "changed_lines_sha256": "60b9ddd825503f75a2176cb45deaed180bfea074ed0df26e6f709683ed5f45d8",
+              "introduced_functions": []
+            },
+            {
+              "context": "@@ -24,8 +25,12 @@ type SidebarRunMeta struct {",
+              "changed_lines_sha256": "e5ee822b5b1326cd74f0f56e10c3ac42c335ab428e7d6e04168e3804f57535d1",
+              "introduced_functions": []
+            },
+            {
+              "context": "@@ -37,6 +42,7 @@ func (r *RunsRepo) SidebarRunMetas(ids []string) map[string]SidebarRunMeta {",
+              "changed_lines_sha256": "af753bef7bf2842f7cebfde5ac859f0399d1c943a188b8eb0a711c734adc2b0f",
+              "introduced_functions": []
+            },
+            {
+              "context": "@@ -51,9 +57,10 @@ func (r *RunsRepo) SidebarRunMetas(ids []string) map[string]SidebarRunMeta {",
+              "changed_lines_sha256": "bd7e13f48b9ea24eb3727c8fae9f7451d2ce4d42b596b8fe4734aed9a4ed43f9",
+              "introduced_functions": []
+            },
+            {
+              "context": "@@ -69,6 +76,22 @@ func (r *RunsRepo) SidebarRunMetas(ids []string) map[string]SidebarRunMeta {",
+              "changed_lines_sha256": "206b85fdf22b5c90b17e54010650b1b1dc4325df8c4cc33b2bb111d58dd15011",
+              "introduced_functions": []
+            },
+            {
+              "context": "@@ -87,13 +110,55 @@ func (r *RunsRepo) SidebarRunMetas(ids []string) map[string]SidebarRunMeta {",
+              "changed_lines_sha256": "d291f21c0ca247ee690521ad9ce67abb007a00474c2fec12262ecc77b6e7b82d",
+              "introduced_functions": [
+                "sidebarNodesExpr",
+                "sidebarTerminalRun"
+              ]
+            },
+            {
+              "context": "@@ -105,18 +170,20 @@ func (r *IssuesRepo) IssueSidebarIdentities(ids []string) map[string]SidebarIssu",
+              "changed_lines_sha256": "85d71893531c94ab2fa8f1b3338f5337ca2891896f510da22a1959ced664a36a",
+              "introduced_functions": []
+            }
+          ]
+        },
+        {
+          "path": "internal/repo/tasks.go",
+          "hunks": [
+            {
+              "context": "@@ -88,3 +88,20 @@ func (r *TasksRepo) IssueHasTasks(issueID string) (bool, error) {",
+              "changed_lines_sha256": "dfc52197d903c8aadc75875ee8b8334ec8555a0d98ff388a06ea6135750e0283",
+              "introduced_functions": [
+                "SidebarRunTaskIDs"
+              ]
+            }
+          ]
+        },
+        {
           "path": "web/workbench.css",
           "hunks": [
             {
@@ -5029,8 +5247,20 @@
         }
       ],
       "source_diff_files": [
+        "chatbot/src/App.jsx",
+        "chatbot/src/RunHistory.jsx",
+        "chatbot/src/navigation.css",
+        "chatbot/src/session-sections.js",
+        "chatbot/tests/run-history.test.jsx",
+        "chatbot/tests/run-sidebar-sections.test.mjs",
+        "internal/httpapi/assistant_session.go",
+        "internal/httpapi/assistant_session_list_test.go",
+        "internal/httpapi/assistant_session_runs.go",
+        "internal/httpapi/assistant_session_runs_test.go",
         "internal/httpapi/space_lanes.go",
         "internal/httpapi/spaces.go",
+        "internal/repo/assistant_run_meta.go",
+        "internal/repo/tasks.go",
         "web/workbench.css",
         "web/workbench.js"
       ],
