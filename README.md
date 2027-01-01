@@ -91,8 +91,12 @@ bash tests/test_pinned_chain.sh /path/to/LoopForge v0.4.6
 
 ### Sidebar ordering and task grouping (fork#11)
 
-`fork/11.patch` pins PR #11 head `6c24f9dc321201ba2939cd5a99afe91c2795cf5c`, including the App sidebar run-history integration fix. The source diff is against parent `86bcbcd7cc033f259ff92d69694b8f1561e48445`. It adds actionable sidebar ordering, expandable run history, and latest pending run grouping by task with supporting lane/requirement fields. It applies after the preceding 17 pinned patches on v0.4.6 without conflict or context adaptations. fork#11 is the final patch in the default chain; PR #2322 carries the former fork#12/fork#13 approval semantics.
+`fork/11.patch` pins PR #11 head `6c24f9dc321201ba2939cd5a99afe91c2795cf5c`, including the App sidebar run-history integration fix. The source diff is against parent `86bcbcd7cc033f259ff92d69694b8f1561e48445`. It adds actionable sidebar ordering, expandable run history, and latest pending run grouping by task with supporting lane/requirement fields. It applies after the preceding 17 pinned patches on v0.4.6 without conflict or context adaptations. fork#11 is followed by upstream #1521 in the default chain; PR #2322 carries the former fork#12/fork#13 approval semantics.
 
 ### Approval issue #90 race fix
 
 The former fork#12/fork#13 approval changes are carried by the complete upstream #2322 patch. They are not separate default chain entries.
+
+### Upstream #1521
+
+`patches/v0.4.6/1521.patch` pins upstream PR #1521 commit `dc99f9215beb3d5d8965cd52a68eeb3801569a8a` against v0.4.6 base `86bcbcd7cc033f259ff92d69694b8f1561e48445`. It adds `excludeTurns: true` only to `thread/resume`; `thread/start` remains unchanged, and the resumed thread continues with `turn/start`.

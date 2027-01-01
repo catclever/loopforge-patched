@@ -5265,6 +5265,47 @@
         "web/workbench.js"
       ],
       "source_files_outside_patch": []
+    },
+    {
+      "id": "1521",
+      "patch": "patches/v0.4.6/1521.patch",
+      "sha256": "c495a7343ee07cb024c6a72f6d0c434ec3b3ba8852a1b9233342b3a619471d6c",
+      "source": "https://github.com/Tencent/LoopForge/pull/1521",
+      "source_commit": "dc99f9215beb3d5d8965cd52a68eeb3801569a8a",
+      "base_commit": "86bcbcd7cc033f259ff92d69694b8f1561e48445",
+      "dependencies": [],
+      "scope": "Add excludeTurns true to thread/resume while preserving thread/start and continuing turn/start; includes regression tests.",
+      "retained_patch_commit": null,
+      "retained_patch_sha256": null,
+      "files": [
+        {
+          "path": "internal/httpapi/assistant_engine_codex.go",
+          "hunks": [
+            {
+              "context": "@@ -203,6 +203,9 @@",
+              "changed_lines_sha256": "",
+              "introduced_functions": []
+            }
+          ]
+        },
+        {
+          "path": "internal/httpapi/assistant_engine_codex_test.go",
+          "hunks": [
+            {
+              "context": "resume-only parameter",
+              "changed_lines_sha256": "",
+              "introduced_functions": [
+                "TestCodexAppServerResumeWithoutHistory"
+              ]
+            }
+          ]
+        }
+      ],
+      "source_diff_files": [
+        "internal/httpapi/assistant_engine_codex.go",
+        "internal/httpapi/assistant_engine_codex_test.go"
+      ],
+      "source_files_outside_patch": []
     }
   ]
 }

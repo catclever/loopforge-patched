@@ -6,7 +6,7 @@ import vm from 'node:vm';
 import crypto from 'node:crypto';
 const root=path.resolve(import.meta.dirname,'..');
 const manifest=JSON.parse(fs.readFileSync(path.join(root,'patch-chain-manifest.json')));
-assert.equal(manifest.entries.length,18);
+assert.equal(manifest.entries.length,19);
 for(const entry of manifest.entries){
   assert.match(entry.source_commit,/^[a-f0-9]{40}$/);
   assert.match(entry.base_commit,/^[a-f0-9]{40}$/);
@@ -50,6 +50,9 @@ state.data.runs=[{id:'a',detail:'keep',status:'old'}];
 const merged=ctx.mergeRunList([{id:'a',status:'new'},{id:'b'}]);
 assert.equal(merged.find(r=>r.id==='a').detail,'keep');
 assert.equal(merged.find(r=>r.id==='a').status,'new');
+assert.equal(fileList('1521').length,2);
+assert.ok(read('internal/httpapi/assistant_engine_codex.go').includes('params["excludeTurns"] = true'));
+assert.ok(read('internal/httpapi/assistant_engine_codex_test.go').includes('TestCodexAppServerResumeWithoutHistory'));
 for(const [file,token] of [['internal/repo/notifications.go','ResolveIssueIDInTx'],['internal/botinteraction/cards.go','repo.ResolveIssueIDForRun'],['internal/repo/run_issue_resolver.go','func ResolveIssueIDForRun'],['web/artifacts.css','.artifact-edit-textarea'],['webtest/tests/runs-actions.test.mjs',"base_sha256:'abcdef',content:'# Updated'"]])assert.ok(read(file).includes(token),`${file}: ${token}`);
 let confirms=0;ctx.afConfirm=async options=>{confirms++;assert.equal(options.danger,true);return false};
 vm.runInContext('let artifactEditState=null;'+extract('web/app/runs.js','confirmArtifactEditLeave'),ctx);
